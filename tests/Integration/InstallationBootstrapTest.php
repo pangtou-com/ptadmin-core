@@ -11,6 +11,8 @@ use Illuminate\Support\Facades\DB;
 use Orchestra\Testbench\TestCase;
 use PTAdmin\Core\Install\InstallStateStore;
 use PTAdmin\Core\Providers\PTAdminServiceProvider;
+use PTAdmin\Addon\Catalog\AddonCatalog;
+use PTAdmin\Schema\SchemaFile\SchemaSourceDiscovery;
 
 final class InstallationBootstrapTest extends TestCase
 {
@@ -64,6 +66,27 @@ final class InstallationBootstrapTest extends TestCase
         self::assertDirectoryDoesNotExist($this->storage.'/app/ptadmin');
         $this->runPackageDiscovery();
         self::assertDirectoryDoesNotExist($this->storage.'/app/ptadmin');
+        self::assertSame([], $this->app['db']->getConnections());
+    }
+
+    public function testNativeSchemaDirectoryPreservesAdminPrefixBeforeInstallation(): void
+    {
+        $directory = $this->storage.'/schemas';
+        mkdir($directory.'/admin', 0700, true);
+        file_put_contents($directory.'/admin/users.schema.json', '{"resource":"admin_users"}');
+        $discovery = new SchemaSourceDiscovery(
+            $this->app->make(AddonCatalog::class),
+            $this->storage.'/application',
+            realpath($directory).DIRECTORY_SEPARATOR,
+            $this->storage.'/addons',
+        );
+        $sources = $discovery->discoverCore();
+        self::assertCount(1, $sources);
+        self::assertSame('admin/users.schema.json', $sources[0]['relative_path']);
+        self::assertSame('core', $sources[0]['owner_type']);
+        self::assertSame('{"resource":"admin_users"}', file_get_contents($sources[0]['path']));
+        $this->get('/')->assertRedirect('/__ptadmin__/install');
+        $this->get('/__ptadmin__/install')->assertOk();
         self::assertSame([], $this->app['db']->getConnections());
     }
 

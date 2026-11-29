@@ -716,6 +716,34 @@ PHP);
     }
 
     #[RunInSeparateProcess]
+    public function testPreviouslyLoadedDirectiveCanRegisterThroughEquivalentDirectoryPath(): void
+    {
+        $directory = $this->root.'/demo';
+        mkdir($directory.'/src/Directives', 0700, true);
+        file_put_contents($directory.'/src/Directives/DemoDirective.php', <<<'PHP'
+<?php
+namespace ReloadedDemo;
+use PTAdmin\Addon\Runtime\Contracts\TemplateDirectiveProviderInterface;
+use PTAdmin\Template\Directive\DirectiveRegistration;
+final class DemoDirective implements TemplateDirectiveProviderInterface
+{
+    public function register(DirectiveRegistration $registry, array $manifest): void
+    {
+        $registry->define('label')->output(static fn (): string => '已注册')->commit();
+    }
+}
+PHP);
+        require realpath($directory.'/src/Directives/DemoDirective.php');
+        $app = new Application($this->root);
+        $manifest = ['code' => 'demo', 'version' => '1.0.0', 'namespace' => 'ReloadedDemo'];
+        foreach ([$directory.'/./', realpath($directory)] as $path) {
+            $registry = new DirectiveRegistry();
+            (new TemplateDirectiveLoader($app, $registry))->register($path, 'demo', $manifest);
+            self::assertSame('已注册', (new \PTAdmin\Template\Runtime\TemplateRenderer($registry))->render('@pt:demo_label()'));
+        }
+    }
+
+    #[RunInSeparateProcess]
     public function testLowercaseResourcesDirectoryIsAccepted(): void
     {
         $this->remove($this->root.'/runtime-addon');

@@ -8,6 +8,7 @@ use Illuminate\Contracts\View\Engine;
 use Illuminate\View\Compilers\CompilerInterface;
 use Illuminate\View\Engines\CompilerEngine;
 use InvalidArgumentException;
+use PTAdmin\Core\Filesystem\LocalPath;
 use PTAdmin\Core\Theme\ThemeViewLoader;
 use Throwable;
 
@@ -40,18 +41,25 @@ final class ThemeTemplateEngine implements Engine
 
     public function registerDirectory(string $directory): void
     {
-        $this->directories[rtrim($directory, '/')] = true;
+        $this->directories[rtrim(LocalPath::normalize($directory), '/')] = true;
     }
 
     private function directiveRoot(string $path): ?string
     {
+        $real = realpath($path);
         $directories = array_keys($this->directories);
         $theme = $this->themes->directory();
         if ($theme !== null) {
-            array_unshift($directories, rtrim($theme, '/'));
+            array_unshift($directories, rtrim(LocalPath::normalize($theme), '/'));
         }
         foreach ($directories as $directory) {
-            if (str_starts_with($path, $directory.'/')) {
+            // 先保留原路径归属，避免 ../ 或目录内符号链接逃逸后被当作普通 Blade 放行。
+            if (LocalPath::relativeTo($path, $directory) !== null) {
+                return $directory;
+            }
+            $base = realpath($directory);
+            if ($base !== false && (LocalPath::relativeTo($path, $base) !== null
+                || ($real !== false && LocalPath::relativeTo($real, $base) !== null))) {
                 return $directory;
             }
         }
@@ -78,7 +86,7 @@ final class ThemeTemplateEngine implements Engine
         }
         $real = realpath($path);
         $base = realpath($root);
-        if ($real === false || $base === false || !str_starts_with($real, $base.'/') || is_link($path)) {
+        if ($real === false || $base === false || LocalPath::relativeTo($real, $base) === null || is_link($path)) {
             throw new InvalidArgumentException('模板引用必须位于当前主题或已注册的指令目录内。');
         }
         if (isset($this->rendering[$real]) || count($this->rendering) >= 20) {
@@ -96,7 +104,7 @@ final class ThemeTemplateEngine implements Engine
             if (!$exception instanceof InvalidArgumentException) {
                 throw $exception;
             }
-            throw new InvalidArgumentException('主题模板 '.substr($path, strlen(rtrim($root, '/')) + 1).'：'.$exception->getMessage(), 0, $exception);
+            throw new InvalidArgumentException('主题模板 '.LocalPath::relativeTo($path, $root).'：'.$exception->getMessage(), 0, $exception);
         } finally {
             unset($this->rendering[$real]);
             if ($this->rendering === []) {

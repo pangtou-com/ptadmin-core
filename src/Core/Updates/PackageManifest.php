@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PTAdmin\Core\Updates;
 
+use PTAdmin\Core\Filesystem\LocalPath;
 use RuntimeException;
 
 /** 官方应用产物的文件协议；不加载归档中的 PHP，构建端、平台与独立更新进程共用。 */
@@ -86,6 +87,7 @@ final class PackageManifest
     /** @return array<string, array{size:int,sha256:string}> */
     public static function files(string $root, array $paths = ['vendor', 'composer.json', 'composer.lock']): array
     {
+        $root = rtrim(LocalPath::normalize($root), '/');
         $files = [];
         foreach ($paths as $path) {
             self::path($path);
@@ -98,7 +100,10 @@ final class PackageManifest
                     if ($file->isLink() || !$file->isFile()) {
                         throw new RuntimeException('发行目录包含特殊文件：'.$file->getPathname());
                     }
-                    $relative = substr($file->getPathname(), strlen($root) + 1);
+                    $relative = LocalPath::relativeTo($file->getPathname(), $root);
+                    if ($relative === null) {
+                        throw new RuntimeException('发行文件不在扫描目录内：'.$file->getPathname());
+                    }
                     self::path($relative);
                     $files[$relative] = ['size' => $file->getSize(), 'sha256' => self::fingerprint($root, $relative)];
                 }

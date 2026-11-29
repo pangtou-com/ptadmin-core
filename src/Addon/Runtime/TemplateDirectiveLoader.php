@@ -50,6 +50,10 @@ final class TemplateDirectiveLoader
         $files = glob($path.'/*.php') ?: [];
         sort($files, SORT_STRING);
         foreach ($files as $file) {
+            $file = realpath($file);
+            if ($file === false) {
+                throw new AddonException('插件模板指令文件无法解析：'.$path, 'invalid_directives');
+            }
             $before = get_declared_classes();
             require_once $file;
             $directiveClasses = [];
@@ -64,7 +68,8 @@ final class TemplateDirectiveLoader
                 } catch (\ReflectionException) {
                     continue;
                 }
-                if ($reflection->getFileName() !== $file) {
+                $declaredFile = $reflection->getFileName();
+                if ($declaredFile === false || realpath($declaredFile) !== $file) {
                     continue;
                 }
                 $declared[] = $class;

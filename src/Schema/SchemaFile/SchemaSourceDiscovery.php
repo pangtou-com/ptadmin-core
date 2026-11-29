@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PTAdmin\Schema\SchemaFile;
 
 use PTAdmin\Addon\Catalog\AddonCatalog;
+use PTAdmin\Core\Filesystem\LocalPath;
 use RuntimeException;
 
 final class SchemaSourceDiscovery
@@ -16,9 +17,9 @@ final class SchemaSourceDiscovery
         private string $addonsPath,
         private string $applicationOwner = 'host',
     ) {
-        $this->applicationPath = rtrim($applicationPath, '/');
-        $this->corePath = rtrim($corePath, '/');
-        $this->addonsPath = rtrim($addonsPath, '/');
+        $this->applicationPath = rtrim(LocalPath::normalize($applicationPath), '/');
+        $this->corePath = rtrim(LocalPath::normalize($corePath), '/');
+        $this->addonsPath = rtrim(LocalPath::normalize($addonsPath), '/');
     }
 
     /**
@@ -75,7 +76,7 @@ final class SchemaSourceDiscovery
         string $source
     ): array {
         $sources = [];
-        $this->appendDirectory($sources, rtrim($directory, '/'), $ownerType, $ownerCode, $source);
+        $this->appendDirectory($sources, rtrim(LocalPath::normalize($directory), '/'), $ownerType, $ownerCode, $source);
         usort($sources, static fn (array $left, array $right): int => strcmp($left['path'], $right['path']));
 
         return $sources;
@@ -101,7 +102,7 @@ final class SchemaSourceDiscovery
             if (!$file->isFile() || $file->isLink()) {
                 continue;
             }
-            $path = str_replace('\\', '/', $file->getPathname());
+            $path = LocalPath::normalize($file->getPathname());
             if (!preg_match('/\.schema\.jsonc?$/i', $path)) {
                 continue;
             }

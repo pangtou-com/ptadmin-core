@@ -14,6 +14,8 @@ use Illuminate\Events\Dispatcher;
 use Illuminate\Container\Container;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\PreserveGlobalState;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use Illuminate\Foundation\Exceptions\Renderer\Mappers\BladeMapper;
 use Illuminate\View\ViewException;
 use Symfony\Component\ErrorHandler\Exception\FlattenException;
@@ -68,6 +70,96 @@ final class ThemeTemplateEngineTest extends TestCase
     public static function viewScopes(): array
     {
         return ['宿主视图' => [false], '当前主题' => [true]];
+    }
+
+    public function testRegisteredNativeDirectoryRendersDirectivesWithSlashViewPath(): void
+    {
+        $this->files->put($this->root.'/native.blade.php', '@pt:test_label(value="native-path")');
+        $this->engine->registerDirectory(realpath($this->root).DIRECTORY_SEPARATOR);
+        $view = str_replace(DIRECTORY_SEPARATOR, '/', realpath($this->root.'/native.blade.php'));
+        self::assertSame('native-path', trim($this->engine->get($view)));
+    }
+
+    public function testRegisteredDirectoryAliasStillCompilesNestedViewsAndLoopVariables(): void
+    {
+        $directory = $this->root.'/plugin';
+        $this->files->makeDirectory($directory);
+        $this->engine->registerDirectory($directory.'/./');
+        $this->viewFactory->addNamespace('plugin', realpath($directory));
+        $this->files->put($directory.'/layout.blade.php', '<main>@yield("content")</main>');
+        $this->files->put($directory.'/partial.blade.php', '@pt:test_label(value=$row.title):{{ $row["title"] }}');
+        $this->files->put($directory.'/index.blade.php', '@extends("plugin::layout")@section("content")@pt:test_rows(items=$items,as=row)@include("plugin::partial")@pt:end@endsection');
+
+        // view:cache 与 HTTP 渲染都必须识别同一个已注册目录。
+        $this->engine->getCompiler()->compile(realpath($directory.'/index.blade.php'));
+        self::assertSame('<main>标题:标题</main>', $this->viewFactory->make('plugin::index', ['items' => [['title' => '标题']]])->render());
+    }
+
+    #[RunInSeparateProcess]
+    #[PreserveGlobalState(false)]
+    public function testWindowsSeparatorMatchingCompilesIncludesAndLoopVariables(): void
+    {
+        // 模拟 Windows 分隔符语义，实际文件读写仍使用当前测试机文件系统。
+        define('PTAdmin\\Core\\Filesystem\\DIRECTORY_SEPARATOR', '\\');
+        $directory = $this->root.'/plugin';
+        $this->files->makeDirectory($directory);
+        $canonical = realpath($directory);
+        $this->engine->registerDirectory(str_replace('/', '\\', $canonical).'\\');
+        $this->viewFactory->addNamespace('plugin', str_replace('\\', '/', $canonical));
+        $this->files->put($directory.'/partial.blade.php', '@pt:test_label(value=$row.title):{{ $row["title"] }}');
+        $this->files->put($directory.'/index.blade.php', '@pt:test_rows(items=$items,as=row)@include("plugin::partial")@pt:end');
+
+        self::assertSame('标题:标题', $this->viewFactory->make('plugin::index', ['items' => [['title' => '标题']]])->render());
+    }
+
+    public function testThemeRecognizesEquivalentViewPathWithoutLeakingDirectivesToHost(): void
+    {
+        $directory = $this->root.'/theme';
+        $this->files->makeDirectory($directory);
+        $this->files->put($directory.'/page.blade.php', '@pt:test_label(value="主题")');
+        $this->themes->load(new ThemeDescriptor('test', '1.0.0', realpath($directory), []));
+        self::assertSame('主题', $this->engine->get($this->root.'/./theme/page.blade.php'));
+
+        $this->files->makeDirectory($this->root.'/theme-other');
+        $this->files->put($this->root.'/theme-other/page.blade.php', '@pt:test_label(value="宿主")');
+        self::assertSame('@pt:test_label(value="宿主")', $this->engine->get($this->root.'/theme-other/page.blade.php'));
+    }
+
+    public function testAliasMatchingStillRejectsTraversalOutsideRegisteredDirectory(): void
+    {
+        $directory = $this->root.'/plugin';
+        $this->files->makeDirectory($directory);
+        $this->engine->registerDirectory($directory);
+        $this->files->put($this->root.'/outside.blade.php', '@pt:test_label(value="越界")');
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('已注册的指令目录');
+        $this->engine->get($directory.'/../outside.blade.php');
+    }
+
+    public function testRegisteredAliasCannotBypassSymlinkBoundaryWithCanonicalViewPath(): void
+    {
+        $directory = $this->root.'/plugin';
+        $this->files->makeDirectory($directory);
+        $this->engine->registerDirectory($directory.'/./');
+        $this->files->put($this->root.'/outside.blade.php', '@pt:test_label(value="越界")');
+        if (!@symlink($this->root.'/outside.blade.php', $directory.'/escape.blade.php')) {
+            self::markTestSkipped('当前环境不允许创建符号链接。');
+        }
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('已注册的指令目录');
+        $this->engine->get(realpath($directory).'/escape.blade.php');
+    }
+
+    public function testClearingBladeCacheRecompilesPreviouslyPlainThemeDirectives(): void
+    {
+        $view = $this->root.'/cached-theme.blade.php';
+        $this->files->put($view, '@pt:test_label(value="已修复")');
+        self::assertSame('@pt:test_label(value="已修复")', $this->engine->get($view));
+        $this->themes->load(new ThemeDescriptor('test', '1.0.0', realpath($this->root), []));
+        // 与 view:clear 相同：删除编译产物并清除引擎的进程内状态。
+        $this->files->delete($this->engine->getCompiler()->getCompiledPath($view));
+        $this->engine->forgetCompiledOrNotExpired();
+        self::assertSame('已修复', $this->engine->get($view));
     }
 
     #[DataProvider('viewScopes')]

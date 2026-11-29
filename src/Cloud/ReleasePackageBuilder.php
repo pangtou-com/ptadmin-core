@@ -9,6 +9,7 @@ use Illuminate\Process\Factory as ProcessFactory;
 use PTAdmin\Addon\Manifest\ManifestVerifier;
 use PTAdmin\Cloud\Contracts\DirectiveDocumentationGeneratorInterface;
 use PTAdmin\Core\ApplicationIdentity;
+use PTAdmin\Core\Filesystem\LocalPath;
 use PTAdmin\Core\Theme\ThemeManifestValidator;
 use PTAdmin\Template\Directive\DirectiveDocumentation;
 use ZipArchive;
@@ -53,7 +54,7 @@ final class ReleasePackageBuilder
         }
         $directory = realpath($directory);
         $work = storage_path('app/ptadmin/releases/.staging-'.bin2hex(random_bytes(12)));
-        if (str_starts_with($work, $directory.DIRECTORY_SEPARATOR)) {
+        if (LocalPath::relativeTo($work, $directory) !== null) {
             throw new CloudException('发布源码目录不能包含临时发布目录。', 'invalid_request');
         }
         $snapshot = $work.'/snapshot';
@@ -293,8 +294,8 @@ final class ReleasePackageBuilder
         $paths = [];
         $iterator = new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($root, \FilesystemIterator::SKIP_DOTS), \RecursiveIteratorIterator::SELF_FIRST);
         foreach ($iterator as $file) {
-            $path = substr($file->getPathname(), strlen($root) + 1);
-            if ($file->isLink() || !ReleaseConfiguration::safePath($path)) {
+            $path = LocalPath::relativeTo($file->getPathname(), $root);
+            if ($path === null || $file->isLink() || !ReleaseConfiguration::safePath($path)) {
                 throw new CloudException('构建结果包含不安全路径：'.$path, 'invalid_request');
             }
             if ($file->isDir()) {

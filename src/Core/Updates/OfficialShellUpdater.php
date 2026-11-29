@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PTAdmin\Core\Updates;
 
+use PTAdmin\Core\Filesystem\LocalPath;
 use PTAdmin\Core\Install\AdminFrontendManifest;
 use PTAdmin\Core\Tasks\TaskManager;
 
@@ -42,8 +43,8 @@ final class OfficialShellUpdater
             }
             $allowed = array_fill_keys([...array_column($manifest['files'], 'path'), 'manifest.json'], true);
             foreach (new \RecursiveIteratorIterator(new \RecursiveDirectoryIterator($directory.'/bundle', \FilesystemIterator::SKIP_DOTS)) as $file) {
-                $relative = substr($file->getPathname(), strlen($directory.'/bundle/'));
-                if (!isset($allowed[$relative])) {
+                $relative = LocalPath::relativeTo($file->getPathname(), $directory.'/bundle');
+                if ($relative === null || !isset($allowed[$relative])) {
                     throw new UpdateException('构建包包含清单之外的文件。', 'invalid_archive');
                 }
             }

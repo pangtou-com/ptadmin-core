@@ -10,6 +10,7 @@ if (PHP_SAPI !== 'cli') {
 require __DIR__.'/UpdateFiles.php';
 require __DIR__.'/UpdateRecovery.php';
 require __DIR__.'/ReleaseVersion.php';
+require __DIR__.'/LocalPath.php';
 require __DIR__.'/PackageManifest.php';
 require __DIR__.'/CoreUpdateRunner.php';
 

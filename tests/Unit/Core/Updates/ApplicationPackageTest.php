@@ -74,6 +74,29 @@ final class ApplicationPackageTest extends TestCase
         self::assertNotSame($old['target']['build_id'], $next['target']['build_id']);
     }
 
+    public function testManifestUsesProtocolPathsWithNativeRootAndTrailingSeparator(): void
+    {
+        $root = $this->project('native', '1.0.0');
+        $files = PackageManifest::files(realpath($root).DIRECTORY_SEPARATOR);
+        self::assertArrayHasKey('vendor/ptadmin/core/resources/admin-frontend/index.html', $files);
+        self::assertSame(hash('sha256', 'shell'), $files['vendor/ptadmin/core/resources/admin-frontend/index.html']['sha256']);
+        foreach (array_keys($files) as $path) {
+            self::assertStringNotContainsString('\\', $path);
+        }
+    }
+
+    public function testManifestDoesNotAliasUnixBackslashFilenames(): void
+    {
+        if (DIRECTORY_SEPARATOR !== '/') {
+            self::markTestSkipped('只有 Unix 文件名允许包含反斜杠。');
+        }
+        $root = $this->project('backslash', '1.0.0');
+        file_put_contents($root.'/vendor/unsafe\\file.php', 'content');
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('发行包路径无效');
+        PackageManifest::files($root);
+    }
+
     public function testDescriptionsDoNotChangeEligibilityButCustomDependenciesDo(): void
     {
         $root = $this->project('a', '1.0.0');

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PTAdmin\Core\Theme;
 
 use JsonException;
+use PTAdmin\Core\Filesystem\LocalPath;
 
 final class ThemeDataPackValidator
 {
@@ -77,7 +78,7 @@ final class ThemeDataPackValidator
     {
         $root = realpath($themeRoot);
         $path = realpath($themeRoot.'/'.$file);
-        if ($root === false || $path === false || !is_file($path) || !str_starts_with($path, $root.'/')) {
+        if ($root === false || $path === false || !is_file($path) || LocalPath::relativeTo($path, $root) === null) {
             throw $this->invalid($themeRoot, $index, 'data pack file is unavailable');
         }
         return $path;

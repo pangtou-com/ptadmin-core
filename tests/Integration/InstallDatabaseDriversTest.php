@@ -96,4 +96,33 @@ final class InstallDatabaseDriversTest extends TestCase
         self::assertSame(__('ptadmin::install.database_extensions'), $failures[0]['title']);
         self::assertSame([], $this->app['db']->getConnections());
     }
+
+    public function testSqliteInsideHostUsesPortableRelativeEnvironmentPath(): void
+    {
+        $originalBase = $this->app->basePath();
+        $originalStorage = $this->app->storagePath();
+        mkdir($this->storage.'/host/storage', 0700, true);
+        $this->app->setBasePath(realpath($this->storage.'/host'));
+        $this->app->useStoragePath(realpath($this->storage.'/host/storage'));
+        try {
+            $settings = $this->app->make(InstallDatabaseConfigurator::class)->configure(['db_connection' => 'sqlite']);
+            self::assertSame('storage/database/ptadmin.db', $settings['database']);
+            self::assertFileExists($this->storage.'/host/'.$settings['database']);
+        } finally {
+            $this->app['db']->purge('sqlite');
+            $this->app->setBasePath($originalBase);
+            $this->app->useStoragePath($originalStorage);
+        }
+    }
+
+    public function testSqliteOutsideHostRetainsAbsoluteEnvironmentPath(): void
+    {
+        try {
+            $settings = $this->app->make(InstallDatabaseConfigurator::class)->configure(['db_connection' => 'sqlite']);
+            self::assertSame(storage_path('database/ptadmin.db'), $settings['database']);
+            self::assertFileExists($settings['database']);
+        } finally {
+            $this->app['db']->purge('sqlite');
+        }
+    }
 }

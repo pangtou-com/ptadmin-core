@@ -6,6 +6,7 @@ namespace PTAdmin\Core\Install;
 
 use Illuminate\Database\DatabaseManager;
 use PDO;
+use PTAdmin\Core\Filesystem\LocalPath;
 use PTAdmin\Core\Install\Exceptions\InvalidInstallStateException;
 use Throwable;
 
@@ -182,16 +183,7 @@ final class InstallDatabaseConfigurator
 
     private function environmentDatabaseValue(string $database): string
     {
-        if (!str_starts_with($database, DIRECTORY_SEPARATOR)) {
-            return $database;
-        }
-
-        $base = rtrim(base_path(), DIRECTORY_SEPARATOR).DIRECTORY_SEPARATOR;
-        if (str_starts_with($database, $base)) {
-            return substr($database, strlen($base));
-        }
-
-        return $database;
+        return LocalPath::relativeTo($database, base_path()) ?? $database;
     }
 
     private function ensureMysqlDatabase(string $host, string $port, string $database, string $username, string $password): void

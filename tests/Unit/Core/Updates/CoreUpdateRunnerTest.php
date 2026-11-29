@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace PTAdmin\Core\Tests\Unit\Core\Updates;
 
 use Illuminate\Filesystem\Filesystem;
+use Illuminate\Config\Repository;
+use Illuminate\Container\Container;
 use PHPUnit\Framework\TestCase;
-use PTAdmin\Core\Updates\{UpdateFiles, UpdateRecovery, PackageManifest, ApplicationPackageBuilder, ApplicationPackage};
+use PTAdmin\Core\Tasks\TaskStore;
+use PTAdmin\Core\Updates\{UpdateFiles, UpdateRecovery, PackageManifest, ApplicationPackageBuilder, ApplicationPackage, OfficialUpdateWorkspace};
 use Symfony\Component\Process\Process;
 
 /** 使用真实子进程及文件切换，目标包为真实归档，Artisan 使用可控夹具，避免联网或触碰用户数据库。 */
@@ -18,15 +21,21 @@ final class CoreUpdateRunnerTest extends TestCase
     protected function setUp(): void
     {
         $this->directory = sys_get_temp_dir().'/ptadmin-core-runner-'.bin2hex(random_bytes(6));
-        $this->operation = $this->directory.'/operations/update';
-        foreach (['operations/update', 'vendor', 'bootstrap/cache', 'storage/framework', 'tasks/test', 'app'] as $path) {
+        $taskId = str_repeat('a', 36);
+        $this->operation = $this->directory.'/operations/'.$taskId;
+        foreach (['vendor', 'bootstrap/cache', 'storage/framework', 'tasks/test', 'app'] as $path) {
             UpdateFiles::directory($this->directory.'/'.$path);
         }
-        $source = dirname(__DIR__, 4);
-        foreach (['UpdateFiles', 'UpdateRecovery', 'CoreUpdateRunner', 'PackageManifest', 'ReleaseVersion'] as $class) {
-            copy($source.'/src/Core/Updates/'.$class.'.php', $this->operation.'/'.$class.'.php');
+        $previousContainer = Container::getInstance();
+        $container = new Container();
+        $container->instance('config', new Repository(['ptadmin-updates' => ['path' => $this->directory]]));
+        Container::setInstance($container);
+        try {
+            // 使用生产工作目录打包逻辑，验证更新进程脱离 Composer 后依赖仍完整。
+            (new OfficialUpdateWorkspace(new TaskStore($this->directory.'/tasks')))->run($taskId, static fn (): array => []);
+        } finally {
+            Container::setInstance($previousContainer);
         }
-        copy($source.'/resources/update-recovery.php', $this->operation.'/recover.php');
         file_put_contents($this->operation.'/health.php', '<?php if (!is_file($argv[1]."/migration.done")) { exit(1); }');
         UpdateFiles::write($this->directory.'/composer.json', ['require' => ['ptadmin/core' => '^1.0'], 'autoload' => ['psr-4' => ['App\\' => 'app/']]]);
         UpdateFiles::write($this->directory.'/composer.lock', ['packages' => [['name' => 'ptadmin/core', 'version' => '1.0.0']]]);

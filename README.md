@@ -1,5 +1,9 @@
 # PTAdmin Core
 
+0.14.4 修复 Windows 本地路径分隔符混用导致的主题指令识别、Schema 扫描和发行清单匹配错误，修复插件模板指令类重复加载时的文件归属判断，并保留模板实际目录边界。安装页统一校验 Fetch/XHR 进度响应，遇到超时、HTML 错误页或断连时只显示一条明确提示及最后正常阶段，不把错误页逐段按 JSON 解析。未收到完成事件时提示结果尚未确认，避免立即重复安装。
+
+本版沿用正式 Shell 0.14.2，无新增数据库迁移。Composer 或手动部署后执行 `php artisan view:clear`，使用视图预编译的宿主再运行 `php artisan view:cache`；官方 Core 更新已包含视图缓存清理。Windows 路径语义已覆盖回归测试，尚未完成 Windows 实机验证；后台 Core 在线更新仍要求 Unix 进程环境。
+
 0.13.1 修复 Composer 包发现提前创建 `storage/app/ptadmin` 私有目录的问题，避免 root 执行 Composer 后 Web 安装进程无法访问。插件状态、操作锁和任务存储改为实际写入时创建；缺少插件注册快照时只读发现，正式安装、插件生命周期操作或 `ptadmin:addon:cache` 才持久化快照。沿用正式 Shell 0.13.1，从 0.13.0 升级无新增迁移。此前由 root 创建的运行目录仍需部署人员修正属主，不自动修改现有权限或数据。
 
 `ptadmin/core` 是 PTAdmin 重构后的后端核心包，正式源码目录为当前仓库的 `src/`。核心包统一维护 `Admin`、`Addon`、`Schema`、`User` 和 `Core`，并提供 `Notice`、`Template` 和 `Cloud` 等能力；Schema Runtime 是标准资源和 CRUD 的唯一运行时基础设施。

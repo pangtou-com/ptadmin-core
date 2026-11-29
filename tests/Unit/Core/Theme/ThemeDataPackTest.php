@@ -72,6 +72,24 @@ final class ThemeDataPackTest extends TestCase
         $validator->validate([$pack], $this->root);
     }
 
+    public function testDataPackCannotEscapeThemeThroughDirectorySymlink(): void
+    {
+        mkdir($this->root.'/theme/data', 0700, true);
+        file_put_contents($this->root.'/data/slots.json', '{"records":[]}');
+        if (!@symlink($this->root.'/data', $this->root.'/theme/data/external')) {
+            self::markTestSkipped('当前环境不允许创建符号链接。');
+        }
+        try {
+            $this->expectException(ThemeException::class);
+            $this->expectExceptionMessage('data pack file is unavailable');
+            (new ThemeDataPackValidator())->validate([
+                ['code' => 'slots', 'title' => 'Slots', 'optional' => true, 'requires' => [], 'file' => 'data/external/slots.json'],
+            ], $this->root.'/theme');
+        } finally {
+            unlink($this->root.'/theme/data/external');
+        }
+    }
+
     public function testUnavailableResourceDoesNotExecuteImport(): void
     {
         $pack = new ThemeDataPackDescriptor('slots', 'Slots', '', true, ['cms.ad_slot'], 'data/slots.json', $this->root.'/data/slots.json');

@@ -35,6 +35,7 @@ final class OfficialUpdateWorkspace
             foreach (['UpdateFiles', 'UpdateRecovery', 'CoreUpdateRunner', 'PackageManifest', 'ReleaseVersion'] as $class) {
                 UpdateFiles::copy(__DIR__.'/'.$class.'.php', $directory.'/'.$class.'.php');
             }
+            UpdateFiles::copy(__DIR__.'/../Filesystem/LocalPath.php', $directory.'/LocalPath.php');
             UpdateFiles::copy(__DIR__.'/../../../resources/update-recovery.php', $directory.'/recover.php');
             UpdateFiles::copy(__DIR__.'/../../../resources/update-health.php', $directory.'/health.php');
             return $operation($directory);
