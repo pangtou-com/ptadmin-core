@@ -1,15 +1,15 @@
 {
   "manifest_version": 1,
-  "frontend_version": "0.15.0",
-  "backend_constraint": ">=0.15.0 <0.16.0",
+  "frontend_version": "0.15.1",
+  "backend_constraint": ">=0.15.1 <0.16.0",
   "api_protocol": 1,
   "schema_protocol": 1,
   "entry": "./index.html",
   "files": [
     {
-      "path": "assets/LoginPage-p-nMeNY2.js",
+      "path": "assets/LoginPage-D--8Qg4o.js",
       "size": 5801,
-      "sha256": "a39ce0434ca25d97854890503ee368e4d99d40d5f83b0bc918a85adfbca3310a"
+      "sha256": "ed52d8ad79ffaf7850df11fc97144428500a11cf897f234d6b3526de187c495b"
     },
     {
       "path": "assets/_admin-shared-runtime_element-plus-BMLazA6A.js",
@@ -37,14 +37,14 @@
       "sha256": "b4202ae33cd88860354d4e73a181b682be732c68e4dc5e1e1b3bf4fba62e6e4b"
     },
     {
-      "path": "assets/index-C1mOL9LN.js",
-      "size": 1284475,
-      "sha256": "52632269c331997204e9e1001f52147e20629e8389e180e230b0d20100a944f5"
+      "path": "assets/index-CXXpJNJf.js",
+      "size": 1285657,
+      "sha256": "9a9e1e9a978df80908773cec28351df910477a114aad71e4de066a7c7bf4e209"
     },
     {
-      "path": "assets/index-DXQarj1G.css",
-      "size": 661571,
-      "sha256": "e563a2f62c3e117f6c9e3f57763f432f0d0bcd0cacb3374a1e2980e485b1326c"
+      "path": "assets/index-C_XeCnyJ.css",
+      "size": 661578,
+      "sha256": "20c10de8dec6553eaa3c8feb2d35180a2239e91a03f3c760e5f2844c20821c7c"
     },
     {
       "path": "assets/index.esm-B3ROeNbW-BU_memu0.js",
@@ -159,10 +159,10 @@
     {
       "path": "index.html",
       "size": 5068,
-      "sha256": "87100d1791f09b9cb33b4882a53cfa09ec35f42c7e856e0f6a67d85281503970"
+      "sha256": "2ec08d640e7ad1491161c2123d444007807c4f1e9b2bb098c9ed4e79629ea0d0"
     }
   ],
-  "artifact_sha256": "af41e40e6e363a24566fc36471c4345f44674460acb2e27ae38aaf4823a6fcba",
-  "git_commit": "71bec4574c47af33a946e76349a4b28e4417901a",
-  "source_sha256": "58bdbe7f1ce8484fdcd16309fcbcab6f59c3215aa3e2a6ee4c17cdabee647e62"
+  "artifact_sha256": "1c25edcff859e8f7d42baef78625801ae46bd32607ec292889021b8dad45b43a",
+  "git_commit": "4b1cb63494c5390d92cda44cdca5009ee845c473",
+  "source_sha256": "185647a2c2a49dc9bcb32c879b133b8aada36c1817d5960c3c77b8d26d44effe"
 }
