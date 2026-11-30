@@ -64,6 +64,36 @@ final class UnifiedAuthorizationTest extends TestCase
         (new Filesystem())->deleteDirectory($this->storage);
     }
 
+    public function testCreatingPluginModelRequiresFlowPermissionAndMatchingNamespace(): void
+    {
+        $this->resource = (int) DB::table('admin_resources')->where('resource_key', 'schema.resources')->value('id');
+        $this->grant('admin', ['create'], 'allow', 0);
+        $token = app(SessionManager::class)->issue(Admin::class, $this->admin->id, 'admin')->toArray()['access_token'];
+        $input = ['namespace' => 'cms', 'name' => 'article', 'title' => '文章', 'source_type' => 'studio',
+            'owner_type' => 'app', 'owner_code' => 'host', 'design_flow_id' => 'cms:cms.content'];
+        $manifest = ['code' => 'cms', 'design_flows' => [[
+            'id' => 'cms.content', 'target' => 'schema.designer', 'namespace' => 'cms', 'permission' => 'schema.resources.update',
+            'steps' => [['id' => 'basic', 'title' => '基础设置', 'mount' => ['host_module' => ['ref' => 'schema.basic']]]],
+        ]]];
+        // 隔离声明夹具供真实 HTTP 创建链使用，不安装插件或写入业务库。
+        app(\PTAdmin\Addon\Frontend\FrontendRegistry::class)->withAddonDesignFlows($this->storage.'/addons/cms', $manifest, function () use ($token, $input): void {
+            $this->withToken($token)->postJson('/ptadmin/schema/resources', $input)
+                ->assertForbidden()->assertJsonPath('data.code', 'forbidden');
+            self::assertFalse(DB::table('schema_resources')->where('resource_key', 'cms.article')->exists());
+            $this->withToken($token)->postJson('/ptadmin/schema/resources', ['namespace' => 'app', 'name' => 'basic', 'title' => '普通模型'])
+                ->assertOk();
+            $this->grant('admin', ['update'], 'allow', 0);
+            $this->withToken($token)->postJson('/ptadmin/schema/resources', array_replace($input, ['namespace' => 'app']))
+                ->assertStatus(422)->assertJsonPath('data.code', 'design_flow_unavailable');
+            $this->withToken($token)->postJson('/ptadmin/schema/resources', $input)->assertOk();
+            self::assertDatabaseHas('schema_resources', ['resource_key' => 'cms.article', 'namespace' => 'cms',
+                'owner_type' => 'addon', 'owner_code' => 'cms', 'design_flow_id' => 'cms:cms.content']);
+        });
+        $this->withToken($token)->postJson('/ptadmin/schema/resources', array_replace($input, ['name' => 'missing']))
+            ->assertStatus(422)->assertJsonPath('data.code', 'design_flow_unavailable');
+        self::assertFalse(DB::table('schema_resources')->where('resource_key', 'cms.missing')->exists());
+    }
+
     public function testSessionSubjectIsClearedAfterSuccessFailureAndRejectedSession(): void
     {
         $context = app(\PTAdmin\Schema\Contracts\SchemaSubjectContextInterface::class);

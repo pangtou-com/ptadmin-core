@@ -6,6 +6,10 @@ namespace PTAdmin\Schema\Http\Controllers;
 
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
+use PTAdmin\Addon\Frontend\FrontendRegistry;
+use PTAdmin\Admin\Facades\AdminAuth;
+use PTAdmin\Schema\Contract\CreateResourceInput;
+use PTAdmin\Schema\Contract\SchemaError;
 use PTAdmin\Schema\Meta\Models\Resource;
 use PTAdmin\Schema\Contracts\ResourceServiceInterface;
 use PTAdmin\Schema\Support\Protocol;
@@ -63,9 +67,23 @@ final class ResourceController extends Controller
         });
     }
 
-    public function store(Request $request, ResourceServiceInterface $resources): JsonResponse
+    public function store(Request $request, ResourceServiceInterface $resources, FrontendRegistry $frontend): JsonResponse
     {
-        return $this->respond(fn (): mixed => $resources->createResource($request->all()));
+        return $this->respond(static function () use ($request, $resources, $frontend): mixed {
+            $input = new CreateResourceInput($request->all());
+            $flowId = trim($input->design_flow_id);
+            if ($flowId !== '') {
+                $flow = $frontend->designFlow($flowId);
+                if ($flow === null) {
+                    throw new SchemaError('design_flow_unavailable', '所选设计流程已不可用，请重新选择。');
+                }
+                $permission = $flow['permission'] ?? '';
+                if ($permission !== '' && !AdminAuth::can($permission)) {
+                    throw new SchemaError('forbidden', '没有使用所选设计流程的权限。', ['design_flow_id' => $flowId]);
+                }
+            }
+            return $resources->createResource($input);
+        });
     }
 
     public function show(string $resource, ResourceServiceInterface $resources): JsonResponse
