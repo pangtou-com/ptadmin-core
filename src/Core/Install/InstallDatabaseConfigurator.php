@@ -53,9 +53,9 @@ final class InstallDatabaseConfigurator
 
     /**
      * @param array<string, mixed> $input
-     * @return array{driver:string,database:string,host:string,port:string,username:string,password:string,prefix:string}
+     * @return array{driver:string,database:string,host:string,port:string,username:string,password:string,prefix:string,target_fingerprint:string}
      */
-    public function configure(array $input): array
+    public function configure(array $input, ?string $resumeTarget = null): array
     {
         $driver = strtolower(trim((string) ($input['db_connection'] ?? $input['database_driver'] ?? config('ptadmin.install.database_default', 'mysql'))));
         $this->drivers->assertAvailable($driver);
@@ -75,15 +75,6 @@ final class InstallDatabaseConfigurator
                 throw new InvalidInstallStateException('SQLite 数据库只能填写文件名，不能包含目录路径。');
             }
             $databasePath = storage_path('database/'.$database);
-            if (!is_file($databasePath)) {
-                $directory = dirname($databasePath);
-                if (!is_dir($directory) && !mkdir($directory, 0755, true) && !is_dir($directory)) {
-                    throw new InvalidInstallStateException('无法创建 SQLite 数据库目录。');
-                }
-                if (false === touch($databasePath)) {
-                    throw new InvalidInstallStateException('无法创建 SQLite 数据库文件。');
-                }
-            }
             $settings = [
                 'driver' => 'sqlite',
                 'database' => $databasePath,
@@ -111,9 +102,6 @@ final class InstallDatabaseConfigurator
             if (preg_match('/^[A-Za-z0-9_-]{1,'.$maximumLength.'}$/', $database) !== 1) {
                 throw new InvalidInstallStateException('数据库名称只能包含字母、数字、下划线和短横线，长度不能超过 '.$maximumLength.' 个字符。');
             }
-            if ($driver === 'mysql') {
-                $this->ensureMysqlDatabase($host, $port, $database, $username, $password);
-            }
             $settings = [
                 'driver' => $driver,
                 'host' => $host,
@@ -137,6 +125,25 @@ final class InstallDatabaseConfigurator
             $environmentDatabase = $database;
         }
 
+        // 续装只接受同一数据库目标；用户名和密码可以由数据库运维正常轮换。
+        $targetFingerprint = hash('sha256', json_encode(array_intersect_key($settings,
+            array_flip(['driver', 'database', 'host', 'port', 'prefix', 'search_path'])), JSON_THROW_ON_ERROR));
+        if ($resumeTarget !== null && !hash_equals($resumeTarget, $targetFingerprint)) {
+            throw new InvalidInstallStateException('本次安装已绑定数据库目标和表前缀，请使用原配置继续安装。');
+        }
+
+        if ($driver === 'sqlite' && !is_file($settings['database'])) {
+            $directory = dirname($settings['database']);
+            if (!is_dir($directory) && !mkdir($directory, 0755, true) && !is_dir($directory)) {
+                throw new InvalidInstallStateException('无法创建 SQLite 数据库目录。');
+            }
+            if (false === touch($settings['database'])) {
+                throw new InvalidInstallStateException('无法创建 SQLite 数据库文件。');
+            }
+        } elseif ($driver === 'mysql') {
+            $this->ensureMysqlDatabase($settings['host'], $settings['port'], $settings['database'], $settings['username'], $settings['password']);
+        }
+
         $config = (array) config('database');
         $config['default'] = $driver;
         $config['connections'] = array_merge((array) ($config['connections'] ?? []), [$driver => $settings]);
@@ -145,7 +152,9 @@ final class InstallDatabaseConfigurator
 
         try {
             $this->database->connection($driver)->getPdo();
-            $this->assertNoConflictingTables($driver, $prefix);
+            if ($resumeTarget === null) {
+                $this->assertNoConflictingTables($driver, $prefix);
+            }
         } catch (Throwable $exception) {
             if ($exception instanceof InvalidInstallStateException) {
                 throw $exception;
@@ -154,6 +163,7 @@ final class InstallDatabaseConfigurator
         }
 
         return [
+            'target_fingerprint' => $targetFingerprint,
             'driver' => $driver,
             'database' => $environmentDatabase,
             'host' => (string) ($settings['host'] ?? ''),
@@ -234,9 +244,9 @@ final class InstallDatabaseConfigurator
             $connection->select($query),
         );
 
+        $targets = array_map(static fn (string $name): string => $prefix.$name, self::PTADMIN_TABLES);
         foreach ($tables as $table) {
-            $unprefixed = $prefix !== '' && str_starts_with($table, $prefix) ? substr($table, strlen($prefix)) : $table;
-            if (in_array($unprefixed, self::PTADMIN_TABLES, true)) {
+            if (in_array($table, $targets, true)) {
                 throw new InvalidInstallStateException(sprintf('数据库中已存在 PTAdmin 数据表：%s。请使用空数据库或更换表前缀。', $table));
             }
         }

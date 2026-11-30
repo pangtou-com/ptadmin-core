@@ -18,6 +18,7 @@ use PTAdmin\Notice\NoticeSynchronizer;
 use PTAdmin\Schema\Contracts\ResourceServiceInterface;
 use PTAdmin\Schema\Meta\Models\Resource;
 use PTAdmin\Schema\SchemaFile\SchemaFileSynchronizer;
+use PTAdmin\Schema\SchemaFile\SchemaPublishGuidance;
 use PTAdmin\Schema\SchemaFile\SchemaSourceDiscovery;
 
 /**
@@ -64,15 +65,18 @@ final class ResourceSynchronizer implements ResourceSynchronizerInterface
                 $ownerCode,
                 'addon:'.$code
             );
-            foreach ($this->schemaSynchronizer->sync($schemaFiles, false, false) as $result) {
+            $results = $this->schemaSynchronizer->sync($schemaFiles, false, false);
+            $blocked = array_values(array_filter($results, static fn (array $result): bool => $result['status'] === 'blocked'));
+            if ($blocked !== []) {
+                $guidance = SchemaPublishGuidance::blocked($blocked, '插件 '.$code);
+                throw new AddonException(
+                    '插件 '.$code.'：'.$guidance->getMessage(),
+                    'schema_publish_blocked',
+                    ['resource_key' => $blocked[0]['resource'], 'risk' => $blocked[0]['risk']] + $guidance->details
+                );
+            }
+            foreach ($results as $result) {
                 $schemaKey = $result['resource'];
-                if ($result['status'] === 'blocked') {
-                    throw new AddonException(
-                        'Addon Schema requires an explicit guarded or destructive publish.',
-                        'schema_publish_blocked',
-                        ['resource_key' => $schemaKey, 'risk' => $result['risk']]
-                    );
-                }
                 $storedResource = Resource::query()->where('resource_key', $schemaKey)->first();
                 if ($storedResource?->status === 'disabled') {
                     $this->resources->enableResource($schemaKey);

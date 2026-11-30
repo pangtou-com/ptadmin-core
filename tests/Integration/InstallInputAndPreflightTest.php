@@ -302,6 +302,73 @@ final class InstallInputAndPreflightTest extends TestCase
         self::assertFalse($this->app->make(InstallStateStore::class)->isInstalled());
     }
 
+    public static function resumableStages(): array
+    {
+        return [['database_ready'], ['admin_ready'], ['environment_ready']];
+    }
+
+    #[DataProvider('resumableStages')]
+    public function testRetryAfterMigrationsReusesOnlyTheBoundInstallation(string $failedStage): void
+    {
+        $input = $this->installationInput() + ['db_connection' => 'sqlite', 'db_database' => 'retry.sqlite'];
+        try {
+            $this->app->make(InstallService::class)->install($input, static function (string $stage) use ($failedStage): void {
+                if ($stage === $failedStage) {
+                    throw new \RuntimeException('模拟迁移完成后的后续步骤故障');
+                }
+            });
+            self::fail('故障注入未触发');
+        } catch (\RuntimeException $error) {
+            self::assertSame('模拟迁移完成后的后续步骤故障', $error->getMessage());
+        }
+        self::assertFalse($this->app->make(InstallStateStore::class)->isInstalled());
+        $resume = $this->app->make(InstallStateStore::class)->readResume();
+        self::assertNotNull($resume);
+        foreach ([['username' => 'other-founder'], ['password' => 'different-password'], ['db_prefix' => 'other_'], ['db_database' => 'other.sqlite']] as $changes) {
+            try {
+                $this->app->make(InstallService::class)->install(array_replace($input, $changes));
+                self::fail('不同凭据或目标不能接管续装');
+            } catch (InvalidInstallStateException) {
+                self::assertSame($resume, $this->app->make(InstallStateStore::class)->readResume());
+            }
+        }
+        self::assertFileDoesNotExist($this->root.'/storage/database/other.sqlite');
+        $result = $this->app->make(InstallService::class)->install($input);
+        self::assertTrue($result['installed']);
+        self::assertSame(1, DB::table('admins')->count());
+        self::assertNull($this->app->make(InstallStateStore::class)->readResume());
+        self::assertStringNotContainsString('password_hash', json_encode($result));
+    }
+
+    public function testDifferentPrefixDoesNotConflictWithUnprefixedTables(): void
+    {
+        mkdir($this->root.'/storage/database', 0700, true);
+        $db = new \PDO('sqlite:'.$this->root.'/storage/database/prefix.sqlite');
+        $db->exec('CREATE TABLE admins (id integer primary key)');
+        $db = null;
+        $input = $this->installationInput() + ['db_connection' => 'sqlite', 'db_database' => 'prefix.sqlite', 'db_prefix' => 'new_'];
+        $result = $this->app->make(InstallService::class)->install($input);
+        self::assertTrue($result['installed']);
+    }
+
+    public function testExistingTargetTablesWithoutResumeRecordRemainProtected(): void
+    {
+        mkdir($this->root.'/storage/database', 0700, true);
+        $database = new \PDO('sqlite:'.$this->root.'/storage/database/existing.sqlite');
+        $database->exec('CREATE TABLE pt_admins (id integer primary key)');
+        $database->exec('INSERT INTO pt_admins VALUES (42)');
+        try {
+            $this->app->make(InstallService::class)->install($this->installationInput() + [
+                'db_connection' => 'sqlite', 'db_database' => 'existing.sqlite', 'db_prefix' => 'pt_',
+            ]);
+            self::fail('不能覆盖既有安装');
+        } catch (InvalidInstallStateException $error) {
+            self::assertStringContainsString('pt_admins', $error->getMessage());
+        }
+        self::assertNull($this->app->make(InstallStateStore::class)->readResume());
+        self::assertSame(42, $database->query('SELECT id FROM pt_admins')->fetchColumn());
+    }
+
     private function installationInput(): array
     {
         return [

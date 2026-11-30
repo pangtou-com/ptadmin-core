@@ -65,7 +65,7 @@ return \Illuminate\Foundation\Application::configure(basePath: dirname(__DIR__))
 BOOT);
         file_put_contents($this->root.'/config/app.php', '<?php return '.var_export(['key' => 'base64:'.base64_encode(str_repeat('a', 32)), 'cipher' => 'AES-256-CBC'], true).';');
         file_put_contents($this->root.'/config/auth.php', '<?php return '.var_export([
-            'guards' => ['web' => ['driver' => 'session', 'provider' => 'users']],
+            'guards' => ['web' => ['driver' => 'session', 'provider' => 'users'], 'ptadmin' => ['driver' => 'ptadmin-session']],
             'providers' => ['users' => ['driver' => 'eloquent', 'model' => \PTAdmin\User\Models\User::class]],
         ], true).';');
         file_put_contents($this->root.'/config/database.php', '<?php return '.var_export([
@@ -78,6 +78,7 @@ BOOT);
         file_put_contents($this->root.'/config/logging.php', '<?php return '.var_export([
             'default' => 'single', 'channels' => ['single' => ['driver' => 'single', 'path' => $this->root.'/storage/test.log']],
         ], true).';');
+        file_put_contents($this->root.'/config/cache.php', '<?php return '.var_export(['default' => 'array', 'stores' => ['array' => ['driver' => 'array']]], true).';');
         // 父进程保持 Testbench 已注册的服务，子进程使用独立的真实 Laravel 入口。
         $this->app->setBasePath($this->root);
     }
@@ -103,6 +104,66 @@ BOOT);
         self::assertSame('2.0.0', app(LifecycleStore::class)->read('process-addon')['version']);
         self::assertSame('2.0.0', file_get_contents($this->root.'/storage/provider-version'));
         self::assertSame('1.0.0', app('process-addon.version'));
+    }
+
+    public function testFreshHttpRequestsCanConfirmWhilePluginRoutesAreBeingReplaced(): void
+    {
+        foreach (['1.0.0', '2.0.0'] as $version) {
+            $source = $this->package($version);
+            mkdir($source.'/routes');
+            $route = $version === '1.0.0' ? 'old.php' : 'new.php';
+            file_put_contents($source.'/routes/'.$route, '<?php return static function ($app): void {};');
+            $manifest = json_decode(file_get_contents($source.'/manifest.json'), true);
+            $manifest['routes'] = ['routes/'.$route];
+            file_put_contents($source.'/manifest.json', json_encode($manifest, JSON_THROW_ON_ERROR));
+            if ($version === '1.0.0') {
+                app(Installer::class)->install($source, 'admintest');
+            } else {
+                $path = $source.'/database/schemas/process.entries.schema.json';
+                $definition = json_decode(file_get_contents($path), true);
+                $definition['schema']['fields'][0]['required'] = true;
+                file_put_contents($path, json_encode($definition, JSON_THROW_ON_ERROR));
+            }
+        }
+        $admin = \PTAdmin\Admin\Models\Admin::query()->firstOrFail();
+        $token = app(\PTAdmin\Core\Auth\Session\SessionManager::class)->issue($admin::class, $admin->id, 'admin')->toArray()['access_token'];
+        $tasks = app(TaskManager::class);
+        $task = $tasks->create(TaskManager::ADDON_UPDATE, [
+            'code' => 'process-addon', 'source' => $this->root.'/package-2.0.0', 'web_prefix' => 'admintest',
+        ]);
+        $id = $task['task_id'];
+        $tasks->start($id);
+        $worker = new \Symfony\Component\Process\Process([PHP_BINARY, dirname(__DIR__, 2).'/resources/bin/addon-task.php', $this->root, $id]);
+        $worker->start();
+        try {
+            $deadline = microtime(true) + 10;
+            do {
+                $state = $tasks->get($id);
+                if (($state['schema_confirmation']['status'] ?? null) === 'pending') {
+                    break;
+                }
+                self::assertTrue($worker->isRunning(), $this->diagnostic($id));
+                usleep(20000);
+            } while (microtime(true) < $deadline);
+            self::assertSame('awaiting_schema_confirmation', $state['stage']);
+            self::assertFileDoesNotExist($this->root.'/addons/process-addon/routes/old.php');
+            foreach (['GET', 'POST'] as $method) {
+                $request = new \Symfony\Component\Process\Process([PHP_BINARY, __DIR__.'/../Fixtures/addon-confirmation-http.php', $this->root]);
+                $request->setInput(json_encode([
+                    'method' => $method, 'path' => '/ptadmin/tasks/'.$id.($method === 'POST' ? '/schema-confirmation' : ''),
+                    'token' => $token, 'body' => ['confirmation_id' => $state['schema_confirmation']['id']],
+                ], JSON_THROW_ON_ERROR));
+                self::assertSame(0, $request->run(), $request->getErrorOutput());
+                $response = json_decode($request->getOutput(), true, 512, JSON_THROW_ON_ERROR);
+                self::assertSame(200, $response['status'], $request->getOutput());
+            }
+            self::assertSame(0, $worker->wait(), $this->diagnostic($id));
+            self::assertSame('succeeded', $tasks->get($id)['status']);
+            self::assertSame('active', app(\PTAdmin\Addon\Catalog\AddonCatalog::class)->scan()['addons'][0]['state']);
+            self::assertSame('2.0.0', app(LifecycleStore::class)->read('process-addon')['version']);
+        } finally {
+            $worker->stop();
+        }
     }
 
     public function testChildFailurePreservesOriginalErrorAndOldPackage(): void

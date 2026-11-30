@@ -34,6 +34,32 @@ final class InstallStateStore
         return $this->directory.'/installed.json';
     }
 
+    /** 续装凭据单独存储，不能通过安装状态或安装结果返回。 */
+    public function readResume(): ?array
+    {
+        $resume = $this->readJson($this->directory.'/resume.json', 'installation resume');
+        if ($resume !== null && (!is_string($resume['username'] ?? null)
+            || !is_string($resume['password_hash'] ?? null)
+            || !is_string($resume['target_fingerprint'] ?? null)
+            || preg_match('/^[a-f0-9]{64}$/D', $resume['target_fingerprint']) !== 1)) {
+            throw new InvalidInstallStateException('安装续装记录损坏，请由维护人员核对，不能自动重新安装。');
+        }
+        return $resume;
+    }
+
+    public function writeResume(array $resume): void
+    {
+        $this->writeJson($this->directory.'/resume.json', $resume);
+    }
+
+    public function clearResume(): void
+    {
+        $path = $this->directory.'/resume.json';
+        if (is_file($path) && !unlink($path)) {
+            throw new RuntimeException('无法清理已完成安装的续装凭据。');
+        }
+    }
+
     /**
      * @return array<string, mixed>|null
      */

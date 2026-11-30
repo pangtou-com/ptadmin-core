@@ -132,6 +132,7 @@ final class Installer
             if (!is_dir($this->addonsPath) && !mkdir($this->addonsPath, 0755, true) && !is_dir($this->addonsPath)) {
                 throw new RuntimeException('Unable to create addon directory.');
             }
+            $previousCatalog = $this->catalog->suspend($code);
             $replacement = $stage.'/replacement';
             rename($package, $replacement);
             $backup = $target.'.backup-'.bin2hex(random_bytes(5));
@@ -180,9 +181,9 @@ final class Installer
                 } elseif ($update) {
                     $this->frontend->remove($webPrefix, $code);
                 }
-                $this->catalog->publish($code);
             };
             null !== $this->database ? $this->database->transaction($activate) : $activate();
+            $this->catalog->publish($code);
             if (is_dir($backup)) {
                 $this->deleteDirectory($backup);
             }
@@ -219,6 +220,9 @@ final class Installer
                 } else {
                     $this->frontend->remove($webPrefix, $code);
                 }
+            }
+            if (isset($previousCatalog)) {
+                $this->catalog->restore($previousCatalog);
             }
             throw $exception;
         } finally {

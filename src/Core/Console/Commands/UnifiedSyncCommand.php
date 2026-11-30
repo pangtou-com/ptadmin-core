@@ -11,7 +11,9 @@ use PTAdmin\Addon\Resource\ResourceSynchronizerInterface;
 use PTAdmin\Core\Config\ApplicationConfigSynchronizer;
 use PTAdmin\Core\Install\InstallService;
 use PTAdmin\Notice\NoticeSynchronizer;
+use PTAdmin\Schema\Console\SchemaSyncOutput;
 use PTAdmin\Schema\SchemaFile\SchemaFileSynchronizer;
+use PTAdmin\Schema\SchemaFile\SchemaPublishGuidance;
 use PTAdmin\Schema\SchemaFile\SchemaSourceDiscovery;
 use RuntimeException;
 use Throwable;
@@ -23,7 +25,7 @@ use Throwable;
  */
 final class UnifiedSyncCommand extends Command
 {
-    protected $signature = 'ptadmin:sync';
+    protected $signature = 'ptadmin:sync {--task-id= : 内部 Core 更新任务编号}';
 
     protected $description = '统一同步 Core、宿主应用和已启用插件资源';
 
@@ -42,13 +44,32 @@ final class UnifiedSyncCommand extends Command
 
     public function handle(): int
     {
+        $taskId = $this->option('task-id');
+        if (is_string($taskId) && $taskId !== '') {
+            if (getenv('PTADMIN_UPDATE_COORDINATOR') !== '1') {
+                $this->error('任务确认模式仅供 Core 更新协调进程使用。');
+                return self::FAILURE;
+            }
+            return app(\PTAdmin\Core\Tasks\TaskSchemaConfirmation::class)->run($taskId, fn (): int => $this->syncResources());
+        }
+        return $this->syncResources();
+    }
+
+    private function syncResources(): int
+    {
         try {
             $core = $this->syncCore();
             $application = $this->syncApplication();
             $addons = $this->syncAddons();
             $menus = $this->menus->syncAll();
         } catch (Throwable $exception) {
-            $this->error('统一资源同步失败：'.$exception->getMessage());
+            $taskId = $this->option('task-id');
+            if (is_string($taskId) && $taskId !== '') {
+                $path = app(\PTAdmin\Core\Tasks\TaskStore::class)->taskDirectory($taskId).'/sync-diagnostic.json';
+                $diagnostic = SchemaSyncOutput::diagnostic($exception);
+                \PTAdmin\Core\Updates\UpdateFiles::write($path, $diagnostic);
+            }
+            SchemaSyncOutput::failure($this->output, $exception, '统一资源同步失败', 'ptadmin:sync');
 
             return self::FAILURE;
         }
@@ -113,13 +134,12 @@ final class UnifiedSyncCommand extends Command
         return $count;
     }
 
-    /** @param list<array{resource:string,status:string}> $results */
+    /** @param list<array{resource:string,path:string,status:string,risk:string}> $results */
     private function assertNoBlockedSchemas(array $results, string $owner): void
     {
-        foreach ($results as $result) {
-            if ($result['status'] === 'blocked') {
-                throw new RuntimeException(sprintf('%s Schema %s 需要显式发布确认。', $owner, (string) $result['resource']));
-            }
+        $blocked = array_values(array_filter($results, static fn (array $result): bool => $result['status'] === 'blocked'));
+        if ($blocked !== []) {
+            throw SchemaPublishGuidance::blocked($blocked, $owner);
         }
     }
 }

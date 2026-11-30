@@ -164,6 +164,25 @@ final class TaskController extends Controller
         }
     }
 
+    public function confirmSchema(string $taskId, Request $request, TaskManager $tasks, \PTAdmin\Core\Tasks\TaskStore $store): JsonResponse
+    {
+        $input = $request->validate(['confirmation_id' => ['required', 'string', 'regex:/^[a-f0-9]{64}$/D']]);
+        try {
+            $task = $tasks->get($taskId);
+            $admin = $this->assertTaskPermission($request, $task['type'], 'create');
+            if (!in_array($task['type'], [TaskManager::CORE_UPDATE, TaskManager::ADDON_INSTALL, TaskManager::ADDON_UPDATE, TaskManager::CLOUD_PACKAGE], true)
+                || ($task['type'] === TaskManager::CORE_UPDATE && !$admin->is_founder)) {
+                throw new TaskException('当前账号不能确认该任务的数据结构变更。', 'forbidden');
+            }
+            (new \PTAdmin\Core\Tasks\SchemaConfirmationStore($store->taskDirectory($taskId)))->approve($input['confirmation_id'], (int) $admin->id);
+            return AdminResponse::success('', $tasks->get($taskId));
+        } catch (TaskException $exception) {
+            return $this->error($exception);
+        } catch (\RuntimeException $exception) {
+            return AdminResponse::error(40900, $exception->getMessage(), null, 409);
+        }
+    }
+
     private function assertTaskPermission(Request $request, string $type, string $ability): Admin
     {
         if (TaskManager::requiresFounder($type)) {

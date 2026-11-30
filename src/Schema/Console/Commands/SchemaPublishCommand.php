@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PTAdmin\Schema\Console\Commands;
 
 use Illuminate\Console\Command;
+use PTAdmin\Schema\Console\SchemaSyncOutput;
 use PTAdmin\Schema\SchemaFile\SchemaFileSynchronizer;
 use Throwable;
 
@@ -27,7 +28,7 @@ final class SchemaPublishCommand extends Command
 
             return self::SUCCESS;
         } catch (Throwable $exception) {
-            $this->components->error($exception->getMessage());
+            SchemaSyncOutput::failure($this->output, $exception, 'Schema 发布失败');
 
             return self::FAILURE;
         }

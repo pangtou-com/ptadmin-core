@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace PTAdmin\Schema\SchemaFile;
 
+use PTAdmin\Schema\Contract\CheckDraftResult;
+use PTAdmin\Schema\Contract\SchemaError;
+use PTAdmin\Schema\Contract\ValidationIssue;
 use PTAdmin\Schema\Contracts\PublishServiceInterface;
 use PTAdmin\Schema\Contracts\ResourceServiceInterface;
 use PTAdmin\Schema\Meta\Models\Resource;
@@ -21,6 +24,7 @@ final class SchemaFileSynchronizer
         private ?RuntimeCacheStore $runtimeCache = null,
         private ?RuntimeRegistry $runtimeRegistry = null,
         private ?RuntimeRegistryValidator $runtimeValidator = null,
+        private ?\PTAdmin\Core\Tasks\TaskSchemaConfirmation $taskConfirmation = null,
     ) {
     }
 
@@ -32,6 +36,7 @@ final class SchemaFileSynchronizer
     {
         $definitions = $this->loadAll($files);
         $results = [];
+        $confirmations = [];
         foreach ($definitions as $definition) {
             $resourceKey = $definition['resource'];
             $sync = $this->resources->syncCodeResource([
@@ -59,9 +64,16 @@ final class SchemaFileSynchronizer
                 'resource' => $resourceKey,
                 'expected_checksum' => $checksum,
             ]);
+            $this->assertDraftValid($checked, $resourceKey);
             $risk = (string) ($checked->migration_plan?->risk ?? 'safe');
             if ($risk !== 'safe') {
                 $results[] = $this->result($definition, 'blocked', $risk, $checksum);
+                $confirmations[] = [
+                    'resource' => $resourceKey, 'risk' => $risk, 'checksum' => $checksum,
+                    'path' => $definition['path'], 'source_sha256' => hash_file('sha256', $definition['path']),
+                    'plan_sha256' => hash('sha256', json_encode($checked->migration_plan->toArray(), JSON_THROW_ON_ERROR)),
+                    'changes' => array_map(static fn ($step): array => $step->toArray(), $checked->migration_plan->steps),
+                ];
                 continue;
             }
             $this->runtimeCache?->clear();
@@ -70,6 +82,24 @@ final class SchemaFileSynchronizer
                 'expected_checksum' => $checksum,
             ]);
             $results[] = $this->result($definition, 'published', $risk, $checksum);
+        }
+
+        if ($confirmations !== [] && $this->taskConfirmation !== null) {
+            $public = array_map(static fn (array $item): array => array_intersect_key($item, array_flip(['resource', 'risk', 'changes'])), $confirmations);
+            $confirmed = $this->taskConfirmation->confirm($public, function () use ($confirmations): void {
+                $this->assertConfirmedDrafts($confirmations);
+                foreach ($confirmations as $item) {
+                    $this->publish($item['resource'], $item['risk'] === 'destructive', $item['checksum'], $item['plan_sha256']);
+                }
+            });
+            if ($confirmed) {
+                foreach ($results as &$result) {
+                    if ($result['status'] === 'blocked') {
+                        $result['status'] = 'published';
+                    }
+                }
+                unset($result);
+            }
         }
 
         if ($validateRuntime && !$draftOnly) {
@@ -120,7 +150,7 @@ final class SchemaFileSynchronizer
     }
 
     /** @return array{resource:string,status:string,risk:string,checksum:string} */
-    public function publish(string $resourceKey, bool $force = false): array
+    public function publish(string $resourceKey, bool $force = false, ?string $expectedChecksum = null, ?string $expectedPlan = null): array
     {
         $resource = Resource::query()->where('resource_key', trim($resourceKey))->first();
         if (!$resource) {
@@ -131,10 +161,17 @@ final class SchemaFileSynchronizer
             throw new RuntimeException('Schema resource has no draft: '.$resourceKey);
         }
         $checksum = (string) $draft->checksum;
+        if ($expectedChecksum !== null && !hash_equals($expectedChecksum, $checksum)) {
+            throw new RuntimeException('Schema '.$resourceKey.' 的草稿已变化，请重新确认。');
+        }
         $checked = $this->publish->checkDraft([
             'resource' => $resourceKey,
             'expected_checksum' => $checksum,
         ]);
+        $this->assertDraftValid($checked, $resourceKey);
+        if ($expectedPlan !== null && !hash_equals($expectedPlan, hash('sha256', json_encode($checked->migration_plan->toArray(), JSON_THROW_ON_ERROR)))) {
+            throw new RuntimeException('Schema '.$resourceKey.' 的发布计划已变化，请重新确认。');
+        }
         $risk = (string) ($checked->migration_plan?->risk ?? 'safe');
         if ($risk === 'destructive' && !$force) {
             throw new RuntimeException('Destructive Schema changes require --force: '.$resourceKey);
@@ -154,6 +191,38 @@ final class SchemaFileSynchronizer
         $this->validateRuntime([$resourceKey]);
 
         return ['resource' => $resourceKey, 'status' => 'published', 'risk' => $risk, 'checksum' => $checksum];
+    }
+
+    /** 确认后先核对整批草稿和源码，再开始逐项发布，防止误批后来修改的内容。 */
+    private function assertConfirmedDrafts(array $confirmations): void
+    {
+        $resources = Resource::query()->whereIn('resource_key', array_column($confirmations, 'resource'))
+            ->with(['versions' => static fn ($query) => $query->where('status', 'draft')])->get()->keyBy('resource_key');
+        foreach ($confirmations as $item) {
+            $draft = $resources->get($item['resource'])?->versions->first();
+            if ($draft === null || !hash_equals($item['checksum'], $draft->checksum)
+                || !is_file($item['path']) || !hash_equals($item['source_sha256'], hash_file('sha256', $item['path']))) {
+                throw new RuntimeException('Schema '.$item['resource'].' 的草稿或源码已变化，本次确认已失效。');
+            }
+        }
+    }
+
+    private function assertDraftValid(CheckDraftResult $checked, string $resourceKey): void
+    {
+        if ($checked->validation_result?->passed) {
+            return;
+        }
+        $errors = array_map(
+            static fn (ValidationIssue $issue): string => $issue->path.'：'.$issue->message,
+            $checked->validation_result->errors ?? [],
+        );
+        throw new SchemaError(
+            'invalid_schema_change',
+            'Schema '.$resourceKey." 草稿校验失败，不能通过 --force 跳过。请先处理以下问题：\n".implode("\n", $errors),
+            ['resource_key' => $resourceKey],
+            array_map(static fn (ValidationIssue $issue): array => $issue->toArray(), $checked->validation_result->errors ?? []),
+            stage: 'checking',
+        );
     }
 
     /** @param list<string> $resourceKeys */

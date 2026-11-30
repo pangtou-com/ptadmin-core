@@ -59,6 +59,7 @@ final class TaskManager
 
     /** Stages that may already have changed user assets or dependencies. */
     private const IRREVERSIBLE_STAGES = [
+        'awaiting_schema_confirmation',
         'composer',
         'migrate',
         'installing',

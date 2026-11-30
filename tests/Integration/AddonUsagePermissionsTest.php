@@ -91,6 +91,68 @@ final class AddonUsagePermissionsTest extends TestCase
         }
     }
 
+    public function testConfirmedDestructiveSchemaUpdateCompletesPluginActivation(): void
+    {
+        config(['ptadmin.tasks.schema_confirmation_timeout' => 5]);
+        \Illuminate\Support\Facades\Schema::create('usage_records', static function (\Illuminate\Database\Schema\Blueprint $table): void {
+            $table->id();
+            $table->string('title')->comment('标题');
+            $table->string('obsolete')->nullable()->comment('旧字段');
+        });
+        $schemas = $this->root.'/package/database/schemas';
+        mkdir($schemas, 0700, true);
+        $definition = ['resource' => 'usage.records', 'table_name' => 'usage_records', 'migration_owner' => 'domain',
+            'schema' => ['name' => 'records', 'title' => '插件记录', 'fields' => [
+                ['name' => 'title', 'label' => '标题', 'type' => 'string'],
+                ['name' => 'obsolete', 'label' => '旧字段', 'type' => 'string'],
+            ]]];
+        file_put_contents($schemas.'/usage.records.schema.json', json_encode($definition, JSON_THROW_ON_ERROR));
+        $this->install();
+        array_pop($definition['schema']['fields']);
+        file_put_contents($schemas.'/usage.records.schema.json', json_encode($definition, JSON_THROW_ON_ERROR));
+        file_put_contents($this->root.'/package/manifest.json', json_encode(['code' => 'usage-addon', 'version' => '1.1.0'], JSON_THROW_ON_ERROR));
+        $tasks = app(TaskManager::class);
+        $task = $tasks->create(TaskManager::ADDON_UPDATE, ['code' => 'usage-addon']);
+        $tasks->start($task['task_id']);
+        $store = app(\PTAdmin\Core\Tasks\TaskStore::class);
+        $worker = new \Symfony\Component\Process\Process([PHP_BINARY, __DIR__.'/../Fixtures/schema-confirmation-worker.php', $store->taskDirectory($task['task_id'])]);
+        $worker->start();
+        try {
+            $result = app(\PTAdmin\Core\Tasks\TaskSchemaConfirmation::class)->run($task['task_id'], fn (): array =>
+                app(Installer::class)->install($this->root.'/package', 'console', true));
+            self::assertSame(0, $worker->wait(), $worker->getErrorOutput());
+            self::assertSame('1.1.0', $result['version']);
+            self::assertSame('active', app(LifecycleStore::class)->read('usage-addon')['state']);
+            self::assertSame('1.1.0', app(LifecycleStore::class)->read('usage-addon')['version']);
+            self::assertSame([], glob($this->root.'/addons/usage-addon.backup-*'));
+            $observed = json_decode(file_get_contents($store->taskDirectory($task['task_id']).'/observed.json'), true);
+            self::assertSame('destructive', $observed['schema_confirmation']['resources'][0]['risk']);
+            self::assertSame(1, $tasks->get($task['task_id'])['attempt']);
+            self::assertNull($tasks->get($task['task_id'])['schema_confirmation']);
+        } finally {
+            $worker->stop();
+        }
+    }
+
+    public function testSchemaConfirmationRequiresTaskPermissionAndCurrentRequest(): void
+    {
+        $tasks = app(TaskManager::class);
+        $task = $tasks->create(TaskManager::ADDON_UPDATE, ['code' => 'usage-addon']);
+        $tasks->start($task['task_id']);
+        $confirmation = new \PTAdmin\Core\Tasks\SchemaConfirmationStore(app(\PTAdmin\Core\Tasks\TaskStore::class)->taskDirectory($task['task_id']));
+        $state = $confirmation->request([['resource' => 'usage.entries', 'risk' => 'destructive', 'changes' => []]], 60);
+        $path = '/ptadmin/tasks/'.$task['task_id'].'/schema-confirmation';
+        $input = ['confirmation_id' => $state['schema_confirmation']['id']];
+        $this->postJson($path, $input)->assertUnauthorized();
+        $member = Admin::query()->forceCreate(['username' => 'confirm-member', 'password' => 'unused', 'status' => 1]);
+        $this->login($member);
+        $this->postJson($path, $input)->assertForbidden();
+        $this->login($this->founder);
+        $this->postJson($path, ['confirmation_id' => str_repeat('0', 64)])->assertStatus(409);
+        $this->postJson($path, $input)->assertOk()->assertJsonPath('data.schema_confirmation.status', 'approved');
+        $this->postJson($path, $input)->assertOk()->assertJsonPath('data.attempt', 1);
+    }
+
     public function testInstallationCountsSharedNavigationAndPermissionsSeparately(): void
     {
         $path = $this->root.'/package/resources/menu.json';

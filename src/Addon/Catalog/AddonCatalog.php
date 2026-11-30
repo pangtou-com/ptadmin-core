@@ -69,6 +69,31 @@ final class AddonCatalog
         $this->store->unlock($lock);
     }
 
+    /** 持有发布锁时先暂停目标插件，避免新请求把旧清单与切换后的新代码混用。 */
+    public function suspend(string $code): array
+    {
+        $snapshot = $this->store->read();
+        if ($snapshot === null) {
+            throw new AddonException('插件注册快照缺失。', 'addon_catalog_unavailable');
+        }
+        $pending = $snapshot;
+        foreach ($pending['addons'] as &$addon) {
+            if ($addon['code'] === $code) {
+                $addon['state'] = 'loading';
+                $addon['diagnostic_code'] = 'addon_updating';
+            }
+        }
+        unset($addon);
+        $this->store->write($pending);
+        return $snapshot;
+    }
+
+    /** 仅在旧文件、生命周期和公开资源恢复后，重新开放原运行时快照。 */
+    public function restore(array $snapshot): void
+    {
+        $this->store->write($snapshot);
+    }
+
     /** 生命周期操作成功后、仍持有发布锁时，仅替换目标插件的已验证声明。 */
     public function publish(string $code): void
     {

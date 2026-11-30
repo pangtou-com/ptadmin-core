@@ -256,6 +256,7 @@ final class PTAdminServiceProvider extends ServiceProvider
         $this->registerAddonLifecycleServices();
         $this->app->singleton(SchemaFileLoader::class);
         $this->app->singleton(SchemaFileSynchronizer::class);
+        $this->app->singleton(\PTAdmin\Core\Tasks\TaskSchemaConfirmation::class);
         $this->app->singleton(SchemaSourceDiscovery::class, static function ($app): SchemaSourceDiscovery {
             return new SchemaSourceDiscovery(
                 $app->make(AddonCatalog::class),

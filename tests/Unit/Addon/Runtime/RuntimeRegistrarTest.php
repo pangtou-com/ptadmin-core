@@ -188,6 +188,35 @@ PHP);
     }
 
     #[RunInSeparateProcess]
+    public function testSuspendedCatalogKeepsChangedRoutesOutOfNewRequests(): void
+    {
+        $lifecycle = new LifecycleStore($this->lifecycle);
+        $lifecycle->transition('runtime-addon', 'active');
+        $catalog = new AddonCatalog($this->root, new ManifestVerifier(), $lifecycle);
+        $catalog->rebuild();
+        $lifecycle->transition('runtime-addon', 'validating');
+        $snapshot = $catalog->suspend('runtime-addon');
+        $before = $lifecycle->read('runtime-addon');
+        rename($this->root.'/runtime-addon/routes/admin.php', $this->root.'/runtime-addon/routes/new.php');
+        $manifest = json_decode(file_get_contents($this->root.'/runtime-addon/manifest.json'), true);
+        $manifest['version'] = '1.1.0';
+        $manifest['routes'] = ['routes/new.php'];
+        file_put_contents($this->root.'/runtime-addon/manifest.json', json_encode($manifest));
+        $app = new Application($this->root);
+        $events = new Dispatcher($app);
+        $app->instance('events', $events);
+        $app->instance('router', new Router($events, $app));
+        $registrar = new RuntimeRegistrar($app, $catalog, $this->root);
+
+        $registrar->registerMigrations();
+        self::assertSame(['loaded' => [], 'errors' => []], $registrar->register());
+        self::assertCount(0, $app['router']->getRoutes());
+        $catalog->restore($snapshot);
+        self::assertSame('active', $catalog->scan()['addons'][0]['state']);
+        self::assertSame($before, $lifecycle->read('runtime-addon'));
+    }
+
+    #[RunInSeparateProcess]
     public function testPublishedRoutesRemainAvailableWhileLifecycleIsValidating(): void
     {
         $lifecycle = new LifecycleStore($this->lifecycle);

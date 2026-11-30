@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace PTAdmin\Schema\Console\Commands;
 
 use Illuminate\Console\Command;
+use PTAdmin\Schema\Console\SchemaSyncOutput;
 use PTAdmin\Schema\SchemaFile\SchemaFileSynchronizer;
+use PTAdmin\Schema\SchemaFile\SchemaPublishGuidance;
 use PTAdmin\Schema\SchemaFile\SchemaSourceDiscovery;
 use Throwable;
 
@@ -25,6 +27,10 @@ final class SchemaSyncCommand extends Command
                 return self::SUCCESS;
             }
             $results = $synchronizer->sync($files, (bool) $this->option('draft'));
+            $blocked = array_values(array_filter($results, static fn (array $result): bool => $result['status'] === 'blocked'));
+            if ($blocked !== []) {
+                throw SchemaPublishGuidance::blocked($blocked);
+            }
             $this->table(
                 ['资源', '状态', '风险', '文件'],
                 array_map(static fn (array $result): array => [
@@ -34,16 +40,9 @@ final class SchemaSyncCommand extends Command
                     $result['path'],
                 ], $results)
             );
-            $blocked = array_filter($results, static fn (array $result): bool => $result['status'] === 'blocked');
-            if ($blocked !== []) {
-                $this->components->error('存在 guarded 或 destructive 变更，已保留为草稿。请检查后使用 schema:publish 发布指定资源。');
-
-                return self::FAILURE;
-            }
-
             return self::SUCCESS;
         } catch (Throwable $exception) {
-            $this->components->error($exception->getMessage());
+            SchemaSyncOutput::failure($this->output, $exception, 'Schema 同步失败', 'schema:sync');
 
             return self::FAILURE;
         }

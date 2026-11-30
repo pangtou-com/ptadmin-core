@@ -345,6 +345,8 @@ Route::middleware($authenticatedMiddleware)
         Route::post('{task_id}/retry', [TaskController::class, 'retry'])
             ->where('task_id', '[A-Za-z0-9][A-Za-z0-9._-]{7,127}')
             ->name('retry');
+        Route::post('{task_id}/schema-confirmation', [TaskController::class, 'confirmSchema'])
+            ->whereUuid('task_id')->name('confirm-schema');
         Route::post('{task_id}/cancel', [TaskController::class, 'cancel'])
             ->where('task_id', '[A-Za-z0-9][A-Za-z0-9._-]{7,127}')
             ->name('cancel');

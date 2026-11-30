@@ -137,6 +137,8 @@ final class InstallStateMachine
             'failure' => null,
         ]));
 
+        $this->stateStore->clearResume();
+
         return $marker;
     }
 

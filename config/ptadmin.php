@@ -7,7 +7,7 @@ return [
     'api_url' => env('PTADMIN_API_URL', ''),
     'route_prefix' => env('PTADMIN_ROUTE_PREFIX', 'ptadmin'),
     'web_prefix' => env('PTADMIN_WEB_PREFIX', 'admin'),
-    'backend_version' => env('PTADMIN_CORE_VERSION', '0.14.4'),
+    'backend_version' => env('PTADMIN_CORE_VERSION', '0.15.0'),
     'api_protocol' => (int) env('PTADMIN_API_PROTOCOL', 1),
     'schema_protocol' => (int) env('PTADMIN_SCHEMA_PROTOCOL', 1),
     // 后台部署品牌通过 Bootstrap 公开，与前台站点设置独立。
@@ -130,6 +130,8 @@ return [
         ],
     ],
     'tasks' => [
+        // 原安装进程等待人工确认的最长秒数；超时按原失败恢复流程处理。
+        'schema_confirmation_timeout' => 1800,
         'path' => env('PTADMIN_TASK_PATH', storage_path('app/ptadmin/tasks')),
         'heartbeat_timeout_seconds' => (int) env('PTADMIN_TASK_HEARTBEAT_TIMEOUT', 900),
         'event_limit' => (int) env('PTADMIN_TASK_EVENT_LIMIT', 100),

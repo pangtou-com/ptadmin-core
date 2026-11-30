@@ -48,10 +48,28 @@ final class CoreUpdateRunnerTest extends TestCase
 file_put_contents(__DIR__.'/commands.jsonl', json_encode(array_slice($argv, 1))."\n", FILE_APPEND);
 $command = $argv[1];
 if ($command === 'ptadmin:updates:verify-target' && in_array('--publication-only', $argv, true) && is_file(__DIR__.'/withdraw-after-drain')) { exit(1); }
-if (is_file(__DIR__.'/fail-command') && trim(file_get_contents(__DIR__.'/fail-command')) === $command) { exit(1); }
+if (is_file(__DIR__.'/fail-command') && trim(file_get_contents(__DIR__.'/fail-command')) === $command) {
+    fwrite(STDERR, 'private diagnostic password=private-test-secret');
+    if ($command === 'ptadmin:sync') {
+        file_put_contents(__DIR__.'/tasks/test/sync-diagnostic.json', json_encode(['command' => 'ptadmin:sync', 'message' => 'Schema demo.article 校验失败：fields.title：必填值缺失']));
+    }
+    exit(1);
+}
 if ($command === 'migrate') {
     if (!is_file(__DIR__.'/storage/framework/maintenance.php') || file_get_contents(__DIR__.'/vendor/identity') !== 'updated') { exit(2); }
     file_put_contents(__DIR__.'/migration.done', 'new database');
+}
+if ($command === 'ptadmin:sync' && is_file(__DIR__.'/require-confirmation')) {
+    require glob(__DIR__.'/operations/*/SchemaConfirmationStore.php')[0];
+    $store = new \PTAdmin\Core\Tasks\SchemaConfirmationStore(__DIR__.'/tasks/test');
+    $store->request([['resource' => 'demo.article', 'risk' => 'destructive', 'changes' => []]], 10);
+    $deadline = time() + 10;
+    while (($store->state()['schema_confirmation']['status'] ?? '') !== 'approved') {
+        if (time() >= $deadline) { exit(3); }
+        usleep(20000);
+    }
+    $store->clear();
+    file_put_contents(__DIR__.'/sync.done', 'confirmed');
 }
 CODE);
         foreach (['original' => '1.0.0', 'updated' => '1.1.0'] as $identity => $version) {
@@ -103,6 +121,101 @@ CODE);
         $process = new Process([PHP_BINARY, $this->operation.'/recover.php', 'run']);
         $process->setTimeout(30)->run();
         return $process;
+    }
+
+    public function testSchemaConfirmationDuringMaintenanceContinuesOriginalUpdate(): void
+    {
+        file_put_contents($this->directory.'/require-confirmation', '1');
+        $confirmations = new \PTAdmin\Core\Tasks\SchemaConfirmationStore($this->directory.'/tasks/test');
+        $confirmations->grantAccess('updater-session', 7, time() + 60);
+        $process = new Process([PHP_BINARY, $this->operation.'/recover.php', 'run']);
+        $process->setTimeout(20)->start();
+        try {
+            $deadline = microtime(true) + 10;
+            do {
+                $state = $confirmations->state();
+                if (isset($state['schema_confirmation'])) {
+                    break;
+                }
+                self::assertTrue($process->isRunning(), $process->getErrorOutput());
+                usleep(20000);
+            } while (microtime(true) < $deadline);
+            self::assertSame('awaiting_schema_confirmation', $state['stage']);
+            self::assertFileExists($this->directory.'/storage/framework/maintenance.php');
+            self::assertSame('updated', file_get_contents($this->directory.'/vendor/identity'));
+            self::assertSame('migrating', UpdateFiles::read($this->operation.'/journal.json')['status']);
+            // 实际加载独立维护入口，证明无需 vendor 或 Laravel 也能读取确认状态。
+            $read = new Process([PHP_BINARY, '-r', '$_SERVER = ["REQUEST_METHOD" => "GET", "REQUEST_URI" => "/ptadmin/tasks/test", "HTTP_AUTHORIZATION" => "Bearer updater-session"]; require $argv[1];', $this->directory.'/storage/framework/maintenance.php']);
+            self::assertSame(0, $read->run(), $read->getErrorOutput());
+            self::assertSame($state['schema_confirmation']['id'], json_decode($read->getOutput(), true)['data']['schema_confirmation']['id']);
+            $endpoint = new \PTAdmin\Core\Updates\UpdateConfirmationEndpoint($confirmations, '/ptadmin/tasks/test');
+            $response = $endpoint->handle('POST', '/ptadmin/tasks/test/schema-confirmation', 'Bearer updater-session', ['confirmation_id' => $state['schema_confirmation']['id']]);
+            self::assertSame(200, $response['status']);
+            self::assertSame(0, $process->wait(), $process->getErrorOutput());
+            self::assertSame('confirmed', file_get_contents($this->directory.'/sync.done'));
+            self::assertFileDoesNotExist($this->directory.'/storage/framework/maintenance.php');
+            self::assertSame('completed', UpdateFiles::read($this->operation.'/journal.json')['status']);
+            self::assertSame('succeeded', $confirmations->state()['status']);
+            $commands = file_get_contents($this->directory.'/commands.jsonl');
+            self::assertSame(1, substr_count($commands, 'ptadmin:sync'));
+            self::assertStringContainsString('queue:restart', $commands);
+        } finally {
+            $process->stop();
+        }
+    }
+
+    public function testCliUpdateCanBeConfirmedWithoutLoadingLaravel(): void
+    {
+        file_put_contents($this->directory.'/require-confirmation', '1');
+        $store = new \PTAdmin\Core\Tasks\SchemaConfirmationStore($this->directory.'/tasks/test');
+        $process = new Process([PHP_BINARY, $this->operation.'/recover.php', 'run']);
+        $process->setTimeout(20)->start();
+        try {
+            $deadline = microtime(true) + 10;
+            do {
+                $state = $store->state();
+                if (isset($state['schema_confirmation'])) { break; }
+                self::assertTrue($process->isRunning(), $process->getErrorOutput());
+                usleep(20000);
+            } while (microtime(true) < $deadline);
+            self::assertSame('awaiting_schema_confirmation', $state['stage']);
+            $endpoint = new \PTAdmin\Core\Updates\UpdateConfirmationEndpoint($store, '/ptadmin/tasks/test');
+            $response = $endpoint->handle('POST', '/ptadmin/tasks/test/schema-confirmation', 'Bearer already-logged-in-founder', ['confirmation_id' => $state['schema_confirmation']['id']]);
+            self::assertSame(403, $response['status']);
+            $script = $this->operation.'/confirm-schema.php';
+            $read = new Process([PHP_BINARY, $script]);
+            self::assertSame(0, $read->run(), $read->getErrorOutput());
+            self::assertStringContainsString($state['schema_confirmation']['id'], $read->getOutput());
+            self::assertStringContainsString('demo.article', $read->getOutput());
+            $invalid = new Process([PHP_BINARY, $script, '--confirm='.str_repeat('0', 64)]);
+            self::assertSame(1, $invalid->run());
+            $approve = new Process([PHP_BINARY, $script, '--confirm='.$state['schema_confirmation']['id']]);
+            self::assertSame(0, $approve->run(), $approve->getErrorOutput());
+            self::assertSame(0, $process->wait(), $process->getErrorOutput());
+            self::assertFileDoesNotExist($this->directory.'/storage/framework/maintenance.php');
+            self::assertSame('succeeded', $store->state()['status']);
+            self::assertFileExists($this->directory.'/sync.done');
+            self::assertStringContainsString('server_cli', file_get_contents($this->directory.'/tasks/test/events.jsonl'));
+            $finished = new Process([PHP_BINARY, $script, '--confirm='.$state['schema_confirmation']['id']]);
+            self::assertSame(1, $finished->run());
+        } finally {
+            $process->stop();
+        }
+    }
+
+    public function testFailedSyncPreservesPublicDiagnosticAndPrivateCommandOutput(): void
+    {
+        file_put_contents($this->directory.'/fail-command', 'ptadmin:sync');
+        $process = $this->runUpdate();
+        self::assertFalse($process->isSuccessful());
+        $state = UpdateFiles::read($this->directory.'/tasks/test/state.json');
+        self::assertStringContainsString('应用及插件资源同步失败', $state['error_message']);
+        self::assertStringContainsString('demo.article', $state['error_message']);
+        self::assertStringContainsString('fields.title', $state['error_message']);
+        self::assertStringNotContainsString('private-test-secret', $state['error_message']);
+        self::assertStringNotContainsString('private-test-secret', $process->getErrorOutput());
+        self::assertStringContainsString('private-test-secret', file_get_contents($this->operation.'/command-output.log'));
+        self::assertSame(0600, fileperms($this->operation.'/command-output.log') & 0777);
     }
 
     private function useComposerSource(): void

@@ -38,6 +38,10 @@ final class OfficialUpdateWorkspace
             UpdateFiles::copy(__DIR__.'/../Filesystem/LocalPath.php', $directory.'/LocalPath.php');
             UpdateFiles::copy(__DIR__.'/../../../resources/update-recovery.php', $directory.'/recover.php');
             UpdateFiles::copy(__DIR__.'/../../../resources/update-health.php', $directory.'/health.php');
+            UpdateFiles::copy(__DIR__.'/../Tasks/SchemaConfirmationStore.php', $directory.'/SchemaConfirmationStore.php');
+            UpdateFiles::copy(__DIR__.'/UpdateConfirmationEndpoint.php', $directory.'/UpdateConfirmationEndpoint.php');
+            UpdateFiles::copy(__DIR__.'/../../../resources/update-confirmation.php', $directory.'/confirmation.php');
+            UpdateFiles::copy(__DIR__.'/../../../resources/update-schema-confirm.php', $directory.'/confirm-schema.php');
             return $operation($directory);
         } finally {
             flock($lock, LOCK_UN);

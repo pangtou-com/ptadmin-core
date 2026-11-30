@@ -22,6 +22,12 @@ final class OfficialUpdateInstallCommand extends Command
         try {
             $task = $installer->submit($this->argument('component'), $this->argument('version'), 0, null, (bool) $this->option('database-backup-confirmed'));
             $this->info('更新任务：'.$task['task_id']);
+            if ($this->argument('component') === 'core') {
+                $path = config('ptadmin-updates.path').'/operations/'.$task['task_id'].'/confirm-schema.php';
+                $this->info('准备完成后如需 Schema 确认，请另开终端查看变更：');
+                $this->line('php '.escapeshellarg($path));
+                $this->line('检查变更后，按脚本输出的当前确认编号执行；原更新进程会继续，不要重新安装。');
+            }
             return $this->call('ptadmin:task:run', ['task_id' => $task['task_id']]);
         } catch (\Throwable $error) {
             $this->error($error->getMessage());

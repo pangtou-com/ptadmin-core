@@ -62,6 +62,14 @@ final class OfficialUpdateController
         try {
             $task = $installer->submit($input['component'], $input['version'], (int) $admin->id,
                 $request->attributes->get('ptadmin.request_id'), $input['database_backup_confirmed'] ?? false);
+            if ($input['component'] === 'core') {
+                $directory = app(\PTAdmin\Core\Tasks\TaskStore::class)->taskDirectory($task['task_id']);
+                $session = $request->attributes->get('ptadmin.session');
+                (new \PTAdmin\Core\Tasks\SchemaConfirmationStore($directory))->grantAccess(
+                    $request->bearerToken() ?? '', (int) $admin->id,
+                    min(strtotime($session['expires_at']), strtotime($session['absolute_expires_at'])),
+                );
+            }
             $dispatcher->dispatch($task);
             return AdminResponse::success('', $task, 201);
         } catch (UpdateException $error) {

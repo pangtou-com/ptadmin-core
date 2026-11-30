@@ -68,6 +68,7 @@ final class CoreUpdateExecutor implements TaskExecutorInterface
                 'composer_source' => $composerInstallation ? ['target' => $baseline['target'], 'files' => $baseline['source_snapshot'],
                     'identity_sha256' => is_file(base_path(PackageManifest::IDENTITY)) ? hash_file('sha256', base_path(PackageManifest::IDENTITY)) : null] : null,
                 'timeout' => (int) config('ptadmin-updates.process_timeout'), 'task_directory' => $this->store->taskDirectory($task['task_id']),
+                'api_prefix' => config('ptadmin.api_prefix', 'ptadmin'),
                 'rebuild_caches' => array_values(array_filter([app()->routesAreCached() ? 'route:cache' : null, app()->eventsAreCached() ? 'event:cache' : null])),
                 'config_cached' => app()->configurationIsCached()]);
             return ['directory' => $directory];

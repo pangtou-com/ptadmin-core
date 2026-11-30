@@ -50,7 +50,7 @@ final class CoreUpdateRunner
             }
             $metadata = ['component' => 'core', 'version' => $this->plan['version'], 'maintenance_files' => $maintenance, 'task_directory' => $this->plan['task_directory']];
             UpdateFiles::write($this->directory.'/journal.json', $metadata + ['status' => 'entering_maintenance', 'database_started' => false, 'entries' => []]);
-            if (file_put_contents($maintenance[0], '<?php http_response_code(503); header("Retry-After: 5"); header("X-PTAdmin-Update: maintenance"); echo "系统正在更新，请稍后刷新。"; exit;') === false) {
+            if (file_put_contents($maintenance[0], '<?php require '.var_export($this->directory.'/confirmation.php', true).';') === false) {
                 throw new RuntimeException('无法进入维护状态。');
             }
             UpdateFiles::write($maintenance[1], ['time' => time(), 'retry' => 60]);
@@ -103,7 +103,7 @@ final class CoreUpdateRunner
             $recovery->stage('migrating', ['database_started' => true]);
             $this->event('migrate', 80, '正在执行数据库迁移与资源同步；失败时需按数据库备份恢复。');
             $this->command([$this->plan['php'], $root.'/artisan', 'migrate', '--force', '--no-interaction'], $root, '数据库迁移');
-            $this->command([$this->plan['php'], $root.'/artisan', 'ptadmin:sync', '--no-interaction'], $root, '应用及插件资源同步');
+            $this->command([$this->plan['php'], $root.'/artisan', 'ptadmin:sync', '--task-id='.basename($this->plan['task_directory']), '--no-interaction'], $root, '应用及插件资源同步');
             if ($this->plan['config_cached']) {
                 $this->command([$this->plan['php'], $root.'/artisan', 'config:cache'], $root, '配置缓存重建');
             }
@@ -167,6 +167,10 @@ final class CoreUpdateRunner
 
     private function command(array $command, string $cwd, string $label): void
     {
+        $diagnosticPath = $this->plan['task_directory'].'/sync-diagnostic.json';
+        if (($command[2] ?? null) === 'ptadmin:sync' && is_file($diagnosticPath)) {
+            unlink($diagnosticPath);
+        }
         $pipes = [];
         $environment = getenv();
         $environment['PTADMIN_UPDATE_COORDINATOR'] = '1';
@@ -178,21 +182,30 @@ final class CoreUpdateRunner
         stream_set_blocking($pipes[1], false);
         stream_set_blocking($pipes[2], false);
         $started = time();
+        $lastTick = $started;
         $exit = -1;
+        $output = '';
         try {
             do {
-                // 子进程原始输出不写入公开任务日志，防止业务命令的敏感信息泄露。
-                stream_get_contents($pipes[1]);
-                stream_get_contents($pipes[2]);
+                // 只保留最后 64 KiB 到私有文件，不把原始业务输出放入公开任务。
+                $output = substr($output.stream_get_contents($pipes[1]).stream_get_contents($pipes[2]), -65536);
                 $status = proc_get_status($process);
                 if (!$status['running']) {
                     $exit = $status['exitcode'];
                     break;
                 }
+                $state = UpdateFiles::read($this->plan['task_directory'].'/state.json');
+                $confirmation = $state['schema_confirmation'] ?? null;
+                $waiting = $state['stage'] === 'awaiting_schema_confirmation' && is_array($confirmation)
+                    && strtotime($confirmation['expires_at']) > time();
+                if ($waiting) {
+                    $started += time() - $lastTick;
+                }
+                $lastTick = time();
                 if (time() - $started > $this->plan['timeout']) {
                     throw new RuntimeException($label.'超时。');
                 }
-                if (time() - $this->lastHeartbeat >= 5) {
+                if (!$waiting && time() - $this->lastHeartbeat >= 5) {
                     $this->event(null, null, $label.'进行中。');
                 }
                 usleep(100000);
@@ -201,12 +214,27 @@ final class CoreUpdateRunner
             if (proc_get_status($process)['running']) {
                 proc_terminate($process);
             }
+            $output = substr($output.stream_get_contents($pipes[1]).stream_get_contents($pipes[2]), -65536);
             fclose($pipes[1]);
             fclose($pipes[2]);
             $closed = proc_close($process);
+            $log = fopen($this->directory.'/command-output.log', 'wb');
+            if ($log !== false) {
+                chmod($this->directory.'/command-output.log', 0600);
+                fwrite($log, $label."\n".$output);
+                fclose($log);
+            }
         }
         if (($exit >= 0 ? $exit : $closed) !== 0) {
-            throw new RuntimeException($label.'失败，请部署负责人核对该步骤的环境与依赖。');
+            $message = '';
+            if (($command[2] ?? null) === 'ptadmin:sync' && is_file($diagnosticPath)) {
+                $diagnostic = UpdateFiles::read($diagnosticPath);
+                if (($diagnostic['command'] ?? null) === 'ptadmin:sync' && is_string($diagnostic['message'] ?? null)) {
+                    $message = $diagnostic['message'];
+                }
+            }
+            throw new RuntimeException($label.'失败。'.($message !== '' ? $message.' ' : '')
+                .'请部署负责人查看私有日志：'.$this->directory.'/command-output.log');
         }
     }
 

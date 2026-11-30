@@ -1,15 +1,15 @@
 {
   "manifest_version": 1,
-  "frontend_version": "0.14.2",
-  "backend_constraint": ">=0.14.2 <0.15.0",
+  "frontend_version": "0.15.0",
+  "backend_constraint": ">=0.15.0 <0.16.0",
   "api_protocol": 1,
   "schema_protocol": 1,
   "entry": "./index.html",
   "files": [
     {
-      "path": "assets/LoginPage-DB8oeCul.js",
+      "path": "assets/LoginPage-p-nMeNY2.js",
       "size": 5801,
-      "sha256": "cfb578e86318c4e13476453576622833e471fa3b331948daef0ab87dea873119"
+      "sha256": "a39ce0434ca25d97854890503ee368e4d99d40d5f83b0bc918a85adfbca3310a"
     },
     {
       "path": "assets/_admin-shared-runtime_element-plus-BMLazA6A.js",
@@ -32,19 +32,19 @@
       "sha256": "ef44ae59842e037563a26e27b13fd555ea318083757289e4b3f6bbb8be3023d6"
     },
     {
-      "path": "assets/index-BS5wYjMy.js",
-      "size": 1281299,
-      "sha256": "b35a83faf598355be03d2ed9ad2c4fb22254c1a5921077c860903b79ddaf40c9"
-    },
-    {
       "path": "assets/index-BlMSdDca.js",
       "size": 631178,
       "sha256": "b4202ae33cd88860354d4e73a181b682be732c68e4dc5e1e1b3bf4fba62e6e4b"
     },
     {
-      "path": "assets/index-W0Ipo0x-.css",
-      "size": 660602,
-      "sha256": "edb580a8aa1f584f00be04d659d8d1a89b744f1f1176b077ca7439af734e6b31"
+      "path": "assets/index-C1mOL9LN.js",
+      "size": 1284475,
+      "sha256": "52632269c331997204e9e1001f52147e20629e8389e180e230b0d20100a944f5"
+    },
+    {
+      "path": "assets/index-DXQarj1G.css",
+      "size": 661571,
+      "sha256": "e563a2f62c3e117f6c9e3f57763f432f0d0bcd0cacb3374a1e2980e485b1326c"
     },
     {
       "path": "assets/index.esm-B3ROeNbW-BU_memu0.js",
@@ -159,10 +159,10 @@
     {
       "path": "index.html",
       "size": 5068,
-      "sha256": "17205df911ddb7b6bf346648824dc49e9d1e283fa6c95c621707545eeb887c2f"
+      "sha256": "87100d1791f09b9cb33b4882a53cfa09ec35f42c7e856e0f6a67d85281503970"
     }
   ],
-  "artifact_sha256": "9a4beffdef67e16acd3f8a899ebde3f69cc3eb3fe93f134087fa7115691b0a1b",
-  "git_commit": "718ffb0bb075d3967434d4a59406890c3ad9cf4d",
-  "source_sha256": "91399a7d69843d6f8991b2e086cd8b5427292a9e0ee9ba611ef5dbba42741f37"
+  "artifact_sha256": "af41e40e6e363a24566fc36471c4345f44674460acb2e27ae38aaf4823a6fcba",
+  "git_commit": "71bec4574c47af33a946e76349a4b28e4417901a",
+  "source_sha256": "58bdbe7f1ce8484fdcd16309fcbcab6f59c3215aa3e2a6ee4c17cdabee647e62"
 }

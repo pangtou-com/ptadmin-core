@@ -56,7 +56,9 @@ final class TaskRunCommand extends Command
                 $this->info('Task completed.');
                 return self::SUCCESS;
             }
-            $result = $executors->execute($execution, $tasks);
+            $result = app(\PTAdmin\Core\Tasks\TaskSchemaConfirmation::class)->run(
+                $taskId, static fn (): array => $executors->execute($execution, $tasks),
+            );
             if ($tasks->get($taskId)['status'] === 'running') {
                 $tasks->succeed($taskId, $result);
             }

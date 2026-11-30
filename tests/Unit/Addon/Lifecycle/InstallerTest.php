@@ -151,9 +151,12 @@ final class InstallerTest extends TestCase
         self::assertSame([], $catalog->scan()['addons']);
         $installer->install($this->package('v1', '1.0.0', 'backend-v1', 'frontend-v1'), 'admintest');
         self::assertSame('1.0.0', $catalog->scan()['addons'][0]['version']);
-        $installer->install($this->package('v2', '2.0.0', 'backend-v2', 'frontend-v2'), 'admintest', true, onProgress: function () use ($catalog): void {
+        $installer->install($this->package('v2', '2.0.0', 'backend-v2', 'frontend-v2'), 'admintest', true, onProgress: function (string $stage) use ($catalog): void {
             // 更新文件与资源时，其他请求仍读到上一份已提交清单。
             self::assertSame('1.0.0', $catalog->scan()['addons'][0]['version']);
+            if (in_array($stage, ['sync_resources', 'install_hooks', 'publishing'], true)) {
+                self::assertSame('loading', $catalog->scan()['addons'][0]['state']);
+            }
         });
         self::assertSame('2.0.0', $catalog->scan()['addons'][0]['version']);
         $installer->uninstall('demo-addon', 'admintest');

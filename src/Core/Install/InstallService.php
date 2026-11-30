@@ -66,11 +66,24 @@ final class InstallService
         $this->assertInput($username, $password, $nickname, $email, $mobile, $requestedWebPrefix, $appName, $appUrl);
 
         return $this->stateMachine->install(function (array $state) use ($username, $password, $nickname, $email, $mobile, $appName, $appUrl, $input, $progress): array {
+            $resume = $this->stateStore->readResume();
+            if ($resume !== null && (($resume['username'] ?? null) !== $username
+                || !password_verify($password, $resume['password_hash'] ?? ''))) {
+                throw new InvalidInstallStateException('继续安装需要使用首次提交的管理员账号和密码。');
+            }
             $webPrefix = (string) ($state['web_prefix'] ?? '');
             $this->frontend->assertCanPublishForInstall($webPrefix);
             $this->ensureStorageLink();
             $this->prepareApplicationKey();
-            $database = $this->database->configure($input);
+            $database = $this->database->configure($input, $resume['target_fingerprint'] ?? null);
+            if ($resume === null) {
+                // 冲突检查通过后、任何迁移执行前保存，部分迁移失败也能使用同一凭据续装。
+                $this->stateStore->writeResume([
+                    'username' => $username,
+                    'password_hash' => password_hash($password, PASSWORD_DEFAULT),
+                    'target_fingerprint' => $database['target_fingerprint'],
+                ]);
+            }
             $this->progress($progress, 'database_migrating');
             $exitCode = Artisan::call('migrate', ['--force' => true]);
             if ($exitCode !== 0) {
