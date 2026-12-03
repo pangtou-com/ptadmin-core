@@ -16,11 +16,12 @@ final class PublicConfigDirectiveProvider
 
     public function register(DirectiveRegistration $registry): void
     {
-        $registry->define('config')->output([$this, 'value'])->alias('config')
-            ->description('读取公开配置字段，输出时自动进行 HTML 转义。')
+        $registry->define('config')->output([$this, 'value'])->alias('config')->safeHtml()
+            ->description('读取公开配置字段，默认进行 HTML 转义；escape=false 时原样输出。')
             ->parameter('code', required: true, description: '配置编码。')
             ->parameter('field', required: true, description: '字段编码。')
             ->parameter('source', description: '配置来源。', default: 'system', enum: ['system', 'custom'])
+            ->parameter('escape', 'boolean', description: '是否进行 HTML 转义；仅对可信 HTML 内容显式设为 false。', default: true)
             ->commit();
     }
 
@@ -41,7 +42,18 @@ final class PublicConfigDirectiveProvider
                     return null;
                 }
 
-                return $configuration['effective_values'][$arguments['field']] ?? null;
+                $value = $configuration['effective_values'][$arguments['field']] ?? null;
+                if ($value === null) {
+                    return null;
+                }
+                $output = is_scalar($value)
+                    ? (string) $value
+                    : (string) json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+
+                // 指令自行处理转义，避免默认输出被二次转义；只有显式 false 才输出原文。
+                return ($arguments['escape'] ?? true) === false
+                    ? $output
+                    : htmlspecialchars($output, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
             }
         }
 
