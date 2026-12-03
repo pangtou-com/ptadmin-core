@@ -23,15 +23,13 @@ use PTAdmin\Schema\Runtime\RuntimeHookContext;
  */
 final class AdminRuntimeHook
 {
-    /** @var array<int, string|null> */
-    private array $adminNicknames = [];
-
     public function __construct(
         private ConnectionInterface $database,
         private SessionManager $sessions,
         private AdminAccountManager $adminAccounts,
         private DataScopeRegistry $scopes,
         private NoticeTemplateValidator $noticeTemplates,
+        private \PTAdmin\Admin\Auth\PermissionPayloadReader $permissionPayloads,
     ) {
     }
 
@@ -85,25 +83,27 @@ final class AdminRuntimeHook
         }
 
         $filters = [];
+        $keywords = [];
         foreach ((array) ($query['filters'] ?? []) as $filter) {
             $filter = (array) $filter;
             if (($filter['field'] ?? '') !== 'operator_keyword') {
                 $filters[] = $filter;
                 continue;
             }
-
             $keyword = trim((string) ($filter['value'] ?? ''));
-            if ($keyword === '') {
-                continue;
+            if ($keyword !== '') {
+                $keywords[] = $keyword;
             }
-            $adminIds = $this->database->table('admins')
-                ->where(static function ($admins) use ($keyword): void {
-                    $admins->where('nickname', 'like', '%'.$keyword.'%')
+        }
+        if ($keywords !== []) {
+            $admins = $this->database->table('admins');
+            foreach ($keywords as $keyword) {
+                $admins->where(static function ($query) use ($keyword): void {
+                    $query->where('nickname', 'like', '%'.$keyword.'%')
                         ->orWhere('username', 'like', '%'.$keyword.'%');
-                })
-                ->pluck('id')
-                ->map(static fn ($id): int => (int) $id)
-                ->all();
+                });
+            }
+            $adminIds = $admins->pluck('id')->map(static fn ($id): int => (int) $id)->all();
             $filters[] = ['field' => 'admin_id', 'operator' => 'in', 'value' => $adminIds];
         }
         $query['filters'] = $filters;
@@ -214,31 +214,56 @@ final class AdminRuntimeHook
         [$resourceKey, , $schema] = $this->contextValues($context);
         if ($resourceKey === 'admin.admin_users') {
             unset($row['password']);
-            $row['role_ids'] = $this->database->table('admin_user_roles')->where('admin_id', (int) ($row['id'] ?? 0))->pluck('role_id')->map(static fn ($id): int => (int) $id)->values()->all();
-            $row['role_names'] = $this->database->table('admin_user_roles')
-                ->join('admin_roles', 'admin_roles.id', '=', 'admin_user_roles.role_id')
-                ->where('admin_user_roles.admin_id', (int) ($row['id'] ?? 0))
-                ->whereNull('admin_roles.deleted_at')
-                ->orderBy('admin_user_roles.role_id')
-                ->pluck('admin_roles.name')
-                ->implode('、');
-            $row['permissions'] = $this->permissionPayload('admin', (string) ($row['id'] ?? 0));
-        } elseif ($resourceKey === 'admin.admin_roles') {
-            $row['permissions'] = $this->permissionPayload('role', (string) ($row['id'] ?? 0));
         } elseif ($resourceKey === 'admin.admin_resources') {
             $meta = $this->decodeMeta($row['meta_json'] ?? null);
             unset($row['meta_json']);
-            $row['target_resource_key'] = (string) ($meta['target_resource_key'] ?? $meta['resource_key'] ?? '');
-            $row['icon'] = (string) ($row['icon'] ?? $meta['icon'] ?? '');
+            $row['target_resource_key'] = (string) ($meta['target_resource_key'] ?? '');
+            $row['icon'] = (string) ($row['icon'] ?? '');
             $row['external_url'] = (string) ($meta['external_url'] ?? '');
             $row['owner_type'] = $this->resourceOwnerType($meta);
             $row['owner_code'] = (string) ($meta['owner_code'] ?? '');
             $row['is_core'] = $this->isCoreResource((string) ($row['resource_key'] ?? ''));
-        } elseif (in_array($resourceKey, ['admin.login_logs', 'admin.operation_records'], true)) {
-            $row['admin_name'] = $this->adminName((int) ($row['admin_id'] ?? 0), (string) ($row['username'] ?? ''));
         }
 
         return $row;
+    }
+
+    /** 一页记录的角色、授权和账号名称统一预取，逐条输出阶段不访问数据库。 */
+    public function outputBatch(RuntimeHookContext $context, array $rows): array
+    {
+        if ($rows === []) {
+            return [];
+        }
+        $resourceKey = $context->resourceKey;
+        if ($resourceKey === 'admin.admin_users') {
+            $ids = array_column($rows, 'id');
+            $roles = $this->database->table('admin_user_roles as relations')
+                ->leftJoin('admin_roles as roles', 'roles.id', '=', 'relations.role_id')
+                ->whereIn('relations.admin_id', $ids)->orderBy('relations.role_id')
+                ->get(['relations.admin_id', 'relations.role_id', 'roles.name', 'roles.deleted_at'])->groupBy('admin_id');
+            $permissions = $this->permissionPayloads->forSubjects('admin', $ids);
+            foreach ($rows as &$row) {
+                $assigned = $roles->get($row['id'], collect());
+                $row['role_ids'] = $assigned->pluck('role_id')->map(static fn ($id): int => (int) $id)->all();
+                $row['role_names'] = $assigned->whereNull('deleted_at')->whereNotNull('name')->pluck('name')->implode('、');
+                $row['permissions'] = $permissions[$row['id']] ?? [];
+            }
+            unset($row);
+        } elseif ($resourceKey === 'admin.admin_roles') {
+            $permissions = $this->permissionPayloads->forSubjects('role', array_column($rows, 'id'));
+            foreach ($rows as &$row) {
+                $row['permissions'] = $permissions[$row['id']] ?? [];
+            }
+            unset($row);
+        } elseif (in_array($resourceKey, ['admin.login_logs', 'admin.operation_records'], true)) {
+            $ids = array_values(array_unique(array_filter(array_column($rows, 'admin_id'))));
+            $names = $this->database->table('admins')->whereIn('id', $ids)->pluck('nickname', 'id');
+            foreach ($rows as &$row) {
+                $row['admin_name'] = $names->get($row['admin_id'] ?? 0) ?: ($row['username'] ?? '');
+            }
+            unset($row);
+        }
+        return $rows;
     }
 
     public function executeAction(RuntimeHookContext $context, array $input): array
@@ -269,7 +294,7 @@ final class AdminRuntimeHook
         if ($resourceKey === 'admin.admin_users' && $action === 'sync_permissions') {
             $this->admin($id);
             $this->syncAdminPermissions($id, (array) (($input['data'] ?? [])['permissions'] ?? []));
-            return ['id' => $id, 'permissions' => $this->permissionPayload('admin', (string) $id)];
+            return ['id' => $id, 'permissions' => ($this->permissionPayloads->forSubjects('admin', [$id])[$id] ?? [])];
         }
         if ($resourceKey === 'admin.admin_users' && $action === 'reset_password') {
             $this->admin($id);
@@ -294,7 +319,7 @@ final class AdminRuntimeHook
         if ($resourceKey === 'admin.admin_roles' && $action === 'sync_permissions') {
             $this->role($id);
             $this->syncRolePermissions($id, (array) (($input['data'] ?? [])['permissions'] ?? []));
-            return ['id' => $id, 'permissions' => $this->permissionPayload('role', (string) $id)];
+            return ['id' => $id, 'permissions' => ($this->permissionPayloads->forSubjects('role', [$id])[$id] ?? [])];
         }
         if ($resourceKey === 'admin.admin_resources' && in_array($action, ['move_resource', 'move_menu'], true)) {
             return $this->moveResource($id, (array) ($input['data'] ?? []), $schema);
@@ -434,23 +459,6 @@ final class AdminRuntimeHook
         });
     }
 
-    /** @return list<array<string,mixed>> */
-    private function permissionPayload(string $subjectType, string $subjectId): array
-    {
-        return $this->database->table('admin_grants as grants')->join('admin_resources as resources', 'resources.id', '=', 'grants.resource_id')->whereNull('resources.deleted_at')->where('grants.subject_type', $subjectType)->where('grants.subject_id', $subjectId)->orderBy('grants.id')->get(['resources.resource_key', 'grants.effect', 'grants.abilities_json', 'grants.priority', 'grants.scope_type', 'grants.scope_value_json', 'grants.conditions_json', 'grants.expires_at'])->map(static function ($grant): array {
-            return [
-                'resource_key' => (string) $grant->resource_key,
-                'effect' => (string) $grant->effect,
-                'abilities' => (array) json_decode((string) $grant->abilities_json, true),
-                'priority' => (int) $grant->priority,
-                'scope_type' => $grant->scope_type === null ? null : (string) $grant->scope_type,
-                'scope_value' => $grant->scope_value_json === null ? null : json_decode((string) $grant->scope_value_json, true),
-                'conditions' => $grant->conditions_json === null ? null : json_decode((string) $grant->conditions_json, true),
-                'expires_at' => $grant->expires_at === null ? null : (string) $grant->expires_at,
-            ];
-        })->all();
-    }
-
     /** @param array<string, mixed>|list<mixed>|null $scopeValue */
     private function assertPermissionScope(string $scopeType, ?array $scopeValue): void
     {
@@ -561,7 +569,7 @@ final class AdminRuntimeHook
             $currentMeta = $this->decodeMeta($currentAttributes['meta_json'] ?? null);
             if ((string) ($prepared['type'] ?? $current->type) !== (string) $current->type
                 || (string) ($prepared['entry_permission'] ?? $current->entry_permission) !== (string) $current->entry_permission
-                || (string) ($meta['target_resource_key'] ?? '') !== (string) ($currentMeta['target_resource_key'] ?? $currentMeta['resource_key'] ?? '')
+                || (string) ($meta['target_resource_key'] ?? '') !== (string) ($currentMeta['target_resource_key'] ?? '')
             ) {
                 throw $this->error('resource_binding_protected', '内置导航的类型、目标资源编码和入口业务权限不能修改。', [
                     'resource_key' => (string) $current->resource_key,
@@ -624,7 +632,7 @@ final class AdminRuntimeHook
                 throw $this->error('invalid_entry_permission', '入口必须引用已声明且启用的业务权限。', ['entry_permission' => $entry]);
             }
             if ($type === 'schema') {
-                $target = (string) ($meta['target_resource_key'] ?? $meta['resource_key'] ?? '');
+                $target = (string) ($meta['target_resource_key'] ?? '');
                 $permissionTarget = (string) ($this->decodeMeta($permission->meta_json)['target_resource_key'] ?? '');
                 if ($permissionTarget !== '' && $permissionTarget !== $target) {
                     throw $this->error('invalid_entry_permission', 'Schema 导航入口权限必须属于当前目标资源。', [
@@ -635,10 +643,10 @@ final class AdminRuntimeHook
         }
 
 
-        if ($type === 'group' && (($meta['target_resource_key'] ?? $meta['resource_key'] ?? '') !== '' || ($meta['external_url'] ?? '') !== '')) {
+        if ($type === 'group' && (($meta['target_resource_key'] ?? '') !== '' || ($meta['external_url'] ?? '') !== '')) {
             throw $this->error('invalid_resource_page_fields', '导航分组不能配置页面绑定。', ['field' => 'type']);
         }
-        if ($type === 'schema' && (string) ($meta['target_resource_key'] ?? $meta['resource_key'] ?? '') === '') {
+        if ($type === 'schema' && (string) ($meta['target_resource_key'] ?? '') === '') {
             throw $this->error('invalid_schema_resource', 'Schema 资源必须绑定目标资源。', ['field' => 'target_resource_key']);
         }
         if ($type === 'external' && (string) ($meta['external_url'] ?? '') === '') {
@@ -668,7 +676,7 @@ final class AdminRuntimeHook
             }
         }
 
-        $targetResourceKey = (string) ($meta['target_resource_key'] ?? $meta['resource_key'] ?? '');
+        $targetResourceKey = (string) ($meta['target_resource_key'] ?? '');
         if ($type === 'schema') {
             if ($targetResourceKey === '' || !$this->database->table('schema_resources')
                 ->whereNull('deleted_at')
@@ -868,18 +876,6 @@ final class AdminRuntimeHook
         }
 
         return $admin;
-    }
-
-    private function adminName(int $id, string $fallback): string
-    {
-        if ($id < 1) {
-            return $fallback;
-        }
-        if (!array_key_exists($id, $this->adminNicknames)) {
-            $this->adminNicknames[$id] = $this->database->table('admins')->where('id', $id)->value('nickname');
-        }
-
-        return $this->adminNicknames[$id] ?: $fallback;
     }
 
     private function role(int $id): AdminRole

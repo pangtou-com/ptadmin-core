@@ -92,6 +92,8 @@ Route::middleware($authenticatedMiddleware)
 
 Route::middleware($authenticatedMiddleware)->get($apiPrefix.'/authorization/catalog', \PTAdmin\Admin\Http\Controllers\AuthorizationCatalogController::class)
     ->name('ptadmin.authorization.catalog');
+Route::middleware($authenticatedMiddleware)->post($apiPrefix.'/authorization/roles', \PTAdmin\Admin\Http\Controllers\RolePermissionSourcesController::class)
+    ->name('ptadmin.authorization.roles');
 
 Route::middleware($authenticatedMiddleware)
     ->prefix($apiPrefix.'/dashboard')

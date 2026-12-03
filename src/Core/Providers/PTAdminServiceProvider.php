@@ -667,7 +667,8 @@ final class PTAdminServiceProvider extends ServiceProvider
                 ->hook('delete.after', AdminRuntimeHook::class, 'deleted')
                 ->hook('purge.before', AdminRuntimeHook::class, 'deleting')
                 ->hook('purge.after', AdminRuntimeHook::class, 'deleted')
-                ->hook('output.transform', AdminRuntimeHook::class, 'output');
+                ->hook('output.transform', AdminRuntimeHook::class, 'output')
+                ->hook('output.batch.transform', AdminRuntimeHook::class, 'outputBatch');
             foreach ($actions as $actionKey) {
                 $resource->action($actionKey, AdminRuntimeHook::class, 'executeAction');
             }

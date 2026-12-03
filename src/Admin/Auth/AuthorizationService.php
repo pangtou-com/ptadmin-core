@@ -52,7 +52,7 @@ final class AuthorizationService
         foreach ($resources as $resource) {
             if ((string) $resource->resource_key === $resourceKey) {
                 $meta = $this->decode((string) ($resource->meta_json ?? ''));
-                $target = (string) ($meta['target_resource_key'] ?? $meta['resource_key'] ?? '');
+                $target = (string) ($meta['target_resource_key'] ?? '');
                 if ($target !== '') {
                     $resourceKeys[] = $target;
                 }
@@ -63,7 +63,7 @@ final class AuthorizationService
         foreach ($resources as $resource) {
             $meta = $this->decode((string) ($resource->meta_json ?? ''));
             if (in_array((string) $resource->resource_key, $resourceKeys, true)
-                || in_array((string) ($meta['target_resource_key'] ?? $meta['resource_key'] ?? ''), $resourceKeys, true)) {
+                || in_array((string) ($meta['target_resource_key'] ?? ''), $resourceKeys, true)) {
                 $resourceIds[] = (int) $resource->id;
                 if (in_array($ability, $this->resourceAbilities($resource), true)) {
                     $declaredResourceIds[] = (int) $resource->id;
@@ -144,8 +144,8 @@ final class AuthorizationService
                 'path' => $this->menuPath($path),
                 'children' => [],
             ];
-            $targetResourceKey = (string) ($meta['target_resource_key'] ?? $meta['resource_key'] ?? '');
-            $icon = (string) ($resource->icon ?? $meta['icon'] ?? '');
+            $targetResourceKey = (string) ($meta['target_resource_key'] ?? '');
+            $icon = (string) ($resource->icon ?? '');
             if ($targetResourceKey !== '') {
                 $menu['resource_key'] = $targetResourceKey;
                 $menu['target_resource_key'] = $targetResourceKey;
