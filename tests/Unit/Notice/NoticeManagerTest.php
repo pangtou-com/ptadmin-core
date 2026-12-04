@@ -76,6 +76,24 @@ final class NoticeManagerTest extends TestCase
         Container::setInstance(null);
     }
 
+    public function testInAppBatchReadsDefinitionsOnceForTenAndHundredReceivers(): void
+    {
+        foreach ([10, 100] as $size) {
+            $targets = array_map(static fn (int $id) => NoticeTarget::inApp(NoticeReceiver::admin($id)), range(1, $size));
+            $this->database->flushQueryLog();
+            $this->database->enableQueryLog();
+            $result = Notice::sendMany(scene: 'security.login_warning', targets: $targets, parameters: ['name' => '管理员']);
+            $queries = $this->database->getQueryLog();
+            $this->database->disableQueryLog();
+            self::assertCount($size, $result->targets);
+            self::assertTrue($result->successful());
+            self::assertCount(2, array_filter($queries, static fn ($query) => str_starts_with($query['query'], 'select')));
+            self::assertCount($size + 2, $queries);
+            $receiverIds = $this->database->table('notice_messages')->orderBy('id')->pluck('receiver_id')->map(static fn ($id): int => (int) $id)->all();
+            self::assertSame(range(1, $size), array_slice($receiverIds, -$size));
+        }
+    }
+
     public function testExplicitChannelUsesAdapterAndRecordsExternalDelivery(): void
     {
         $result = Notice::send(

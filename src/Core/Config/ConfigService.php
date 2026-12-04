@@ -8,6 +8,7 @@ use PTAdmin\Core\Config\Models\ConfigDefinition;
 use PTAdmin\Core\Config\Models\ConfigValue;
 use PTAdmin\Schema\Definition\Schema;
 use PTAdmin\Schema\Support\FieldProtection;
+use Illuminate\Cache\DatabaseStore;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Arr;
@@ -64,9 +65,83 @@ final class ConfigService
      */
     public function syncDefinition(array $input): array
     {
-        $ownerType = trim((string) ($input['owner_type'] ?? ''));
-        $ownerCode = trim((string) ($input['owner_code'] ?? ''));
-        $configKey = trim((string) ($input['config_key'] ?? ''));
+        $key = trim((string) ($input['config_key'] ?? ''));
+        return $this->syncDefinitions(trim((string) ($input['owner_type'] ?? '')), trim((string) ($input['owner_code'] ?? '')), [$input])[$key];
+    }
+
+    /** 同一来源的配置共享行锁和历史值检查。重复声明按文件顺序生效。 */
+    public function syncDefinitions(string $ownerType, string $ownerCode, array $inputs): array
+    {
+        return DB::transaction(function () use ($ownerType, $ownerCode, $inputs): array {
+            $owner = ['owner_type' => $ownerType, 'owner_code' => $ownerCode];
+            $result = [];
+            foreach (array_chunk($inputs, 100) as $batch) {
+                $keys = array_map(static fn ($input) => trim((string) ($input['config_key'] ?? '')), $batch);
+                $query = ConfigDefinition::query()->where($owner)->whereIn('config_key', $keys);
+                $stored = (clone $query)->orderBy('config_key')->lockForUpdate()->get()->keyBy('config_key');
+                $models = $stored->all();
+                $protected = [];
+                foreach ($batch as $index => $input) {
+                    $key = $keys[$index];
+                    $definition = $models[$key] ?? new ConfigDefinition($owner + ['config_key' => $key]);
+                    $attributes = $this->definitionAttributes($input, $ownerType, $ownerCode, $key);
+                    if (isset($models[$key])) {
+                        $previous = array_column($definition->schema_json['fields'], null, 'name');
+                        foreach ($attributes['schema_json']['fields'] as $field) {
+                            $before = FieldProtection::mode($previous[$field['name']] ?? []);
+                            $after = FieldProtection::mode($field);
+                            if ($before !== $after && in_array('encrypted', [$before, $after], true)) {
+                                $protected[$key][$field['name']] = true;
+                            }
+                        }
+                    }
+                    $models[$key] = $definition->fill($attributes);
+                }
+                if ($protected !== []) {
+                    $values = ConfigValue::query()->where($owner)->whereIn('config_key', array_keys($protected))
+                        ->select(['id', 'config_key', 'value_json'])->lazyById(250);
+                    foreach ($values as $value) {
+                        foreach ($protected[$value->config_key] as $name => $_) {
+                            if (array_key_exists($name, (array) $value->value_json)) {
+                                throw new ConfigException('Configuration secret storage changes require a data migration: '.$value->config_key.'.'.$name, 'config_secret_migration_required');
+                            }
+                        }
+                    }
+                }
+                $writes = [];
+                $changedKeys = [];
+                foreach ($models as $key => $model) {
+                    if (!$model->exists || $model->isDirty()) {
+                        $changedKeys[] = $key;
+                        $attributes = $model->getAttributes();
+                        unset($attributes['id'], $attributes['created_at'], $attributes['updated_at']);
+                        $writes[$model->exists ? 'update' : 'insert'][] = $attributes + ['created_at' => now(), 'updated_at' => now()];
+                    }
+                }
+                foreach ($writes as $action => $rows) {
+                    foreach (array_chunk($rows, 50) as $chunk) {
+                        if ($action === 'insert') {
+                            ConfigDefinition::query()->insert($chunk);
+                        } else {
+                            ConfigDefinition::query()->upsert($chunk, ['owner_type', 'owner_code', 'config_key'],
+                                array_values(array_diff(array_keys($chunk[0]), ['owner_type', 'owner_code', 'config_key', 'created_at'])));
+                        }
+                    }
+                }
+                $this->invalidateDefinitionsAfterCommit($ownerType, $ownerCode, $changedKeys);
+                if (isset($writes['insert'])) {
+                    $models = $query->get()->keyBy('config_key')->all();
+                }
+                foreach ($models as $key => $model) {
+                    $result[$key] = $this->definitionPayload($model);
+                }
+            }
+            return $result;
+        });
+    }
+
+    private function definitionAttributes(array $input, string $ownerType, string $ownerCode, string $configKey): array
+    {
         $groupCode = trim((string) ($input['group_code'] ?? ''));
         $title = trim((string) ($input['title'] ?? ''));
         $icon = (string) ($input['icon'] ?? 'general');
@@ -110,53 +185,17 @@ final class ConfigService
         if ($issues !== []) {
             throw new ConfigException($issues[0]['message'], 'config_schema_invalid', ['issues' => $issues]);
         }
-        $normalized = $schema->toArray();
-        $checksum = $schema->checksum();
-        $now = now();
-
-        $definition = ConfigDefinition::query()->firstOrNew([
-            'owner_type' => $ownerType,
-            'owner_code' => $ownerCode,
-            'config_key' => $configKey,
-        ]);
-        if ($definition->exists) {
-            $previousFields = array_column((array) ($definition->schema_json['fields'] ?? []), null, 'name');
-            foreach ($normalized['fields'] as $field) {
-                $previousMode = FieldProtection::mode($previousFields[$field['name']] ?? []);
-                $nextMode = FieldProtection::mode($field);
-                if ($previousMode === $nextMode || !in_array('encrypted', [$previousMode, $nextMode], true)) {
-                    continue;
-                }
-                $values = ConfigValue::query()->where([
-                    'owner_type' => $ownerType, 'owner_code' => $ownerCode, 'config_key' => $configKey,
-                ])->get();
-                foreach ($values as $value) {
-                    if (array_key_exists($field['name'], (array) $value->getAttribute('value_json'))) {
-                        throw new ConfigException('Configuration secret storage changes require a data migration: '.$configKey.'.'.$field['name'], 'config_secret_migration_required');
-                    }
-                }
-            }
-        }
-        $definition->fill([
+        return [
             'group_code' => $groupCode,
             'title' => $title,
             'description' => (string) ($input['description'] ?? ''),
             'icon' => $icon,
             'exposure' => $exposure,
             'activation_mode' => $activationMode,
-            'schema_json' => $normalized,
-            'checksum' => $checksum,
+            'schema_json' => $schema->toArray(),
+            'checksum' => $schema->checksum(),
             'status' => array_key_exists('status', $input) ? (bool) $input['status'] : true,
-            'updated_at' => $now,
-        ]);
-        if (!$definition->exists) {
-            $definition->created_at = $now;
-        }
-        $definition->save();
-        $this->forgetAfterCommit($this->definitionCacheKey($ownerType, $ownerCode, $configKey));
-        $this->forgetAfterCommit($this->valueCacheKey($ownerType, $ownerCode, $configKey, 'global', ''));
-
-        return $this->definitionPayload($definition);
+        ];
     }
 
     /** @return array<int, array<string, mixed>> */
@@ -170,8 +209,11 @@ final class ConfigService
             }
         }
 
+        if (!$includeDedicated) {
+            $path = 'schema_json->extensions->ptadmin->configuration->management';
+            $query->where(static fn ($builder) => $builder->whereNull($path)->orWhere($path, '!=', 'dedicated'));
+        }
         return $query->get()
-            ->filter(static fn (ConfigDefinition $definition): bool => $includeDedicated || data_get($definition->schema_json, 'extensions.ptadmin.configuration.management') !== 'dedicated')
             ->map(fn (ConfigDefinition $definition): array => $this->definitionPayload($definition))->values()->all();
     }
 
@@ -182,6 +224,42 @@ final class ConfigService
         if (data_get($definition->schema_json, 'extensions.ptadmin.configuration.management') === 'dedicated') {
             throw new ConfigException('请在对应业务页面管理此配置。', 'config_dedicated_editor_required');
         }
+    }
+
+    /** 停用上次同步后移除的声明，同时失效已缓存的启用状态。 */
+    public function deactivateMissingDefinitions(string $ownerType, string $ownerCode, array $declared): int
+    {
+        return DB::transaction(function () use ($ownerType, $ownerCode, $declared): int {
+            $count = 0;
+            ConfigDefinition::query()->where(['owner_type' => $ownerType, 'owner_code' => $ownerCode, 'status' => true])
+                ->whereNotIn('config_key', $declared)->select(['id', 'config_key'])->lockForUpdate()
+                ->chunkById(100, function ($definitions) use ($ownerType, $ownerCode, &$count): void {
+                    $count += ConfigDefinition::query()->whereIntegerInRaw('id', $definitions->modelKeys())->update(['status' => false]);
+                    $this->invalidateDefinitionsAfterCommit($ownerType, $ownerCode, $definitions->pluck('config_key')->all());
+                });
+            return $count;
+        });
+    }
+
+    private function invalidateDefinitionsAfterCommit(string $ownerType, string $ownerCode, array $configKeys): void
+    {
+        if ($configKeys === []) {
+            return;
+        }
+        $keys = [];
+        foreach ($configKeys as $key) {
+            $keys[] = $this->definitionCacheKey($ownerType, $ownerCode, $key);
+            $keys[] = $this->valueCacheKey($ownerType, $ownerCode, $key, 'global', '');
+        }
+        DB::afterCommit(static function () use ($keys): void {
+            $cache = Cache::store();
+            if ($cache->getStore() instanceof DatabaseStore) {
+                // remember 将 null 当作未命中。数据库缓存用一次批量写入失效整组旧值。
+                $cache->putMany(array_fill_keys($keys, null), 1);
+            } else {
+                $cache->deleteMultiple($keys);
+            }
+        });
     }
 
     /** @return array<string, mixed> */
@@ -245,10 +323,12 @@ final class ConfigService
     public function put(string $ownerType, string $ownerCode, string $configKey, array $data, string $scopeType = 'global', string $scopeId = '', ?int $expectedRevision = null): array
     {
         return DB::transaction(function () use ($ownerType, $ownerCode, $configKey, $data, $scopeType, $scopeId, $expectedRevision): array {
-            $definition = $this->definition($ownerType, $ownerCode, $configKey);
+            $identity = ['owner_type' => $ownerType, 'owner_code' => $ownerCode, 'config_key' => $configKey];
+            $definition = ConfigDefinition::query()->where($identity)->where('status', true)->lockForUpdate()->first();
+            if ($definition === null) {
+                throw new ConfigException('Configuration definition was not found.', 'config_not_found', $identity);
+            }
             $this->assertScope($scopeType, $scopeId);
-            // 定义行始终存在，首次写入也能串行校验 revision，避免丢失并发更新。
-            ConfigDefinition::query()->whereKey($definition->id)->lockForUpdate()->first();
             $existing = ConfigValue::query()->where([
                 'owner_type' => $ownerType,
                 'owner_code' => $ownerCode,

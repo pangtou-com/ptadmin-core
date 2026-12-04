@@ -12,11 +12,11 @@ use PTAdmin\Addon\Manifest\ManifestVerifier;
 use PTAdmin\Addon\Runtime\AddonAutoloader;
 use PTAdmin\Addon\Runtime\RuntimeRegistrar;
 use PTAdmin\Core\Config\ConfigService;
-use PTAdmin\Core\Config\Models\ConfigDefinition;
 use PTAdmin\Core\Dictionary\DictionarySynchronizer;
 use PTAdmin\Notice\NoticeSynchronizer;
 use PTAdmin\Schema\Contracts\ResourceServiceInterface;
 use PTAdmin\Schema\Meta\Models\Resource;
+use PTAdmin\Schema\Meta\Service\ResourceService;
 use PTAdmin\Schema\SchemaFile\SchemaFileSynchronizer;
 use PTAdmin\Schema\SchemaFile\SchemaPublishGuidance;
 use PTAdmin\Schema\SchemaFile\SchemaSourceDiscovery;
@@ -57,8 +57,6 @@ final class ResourceSynchronizer implements ResourceSynchronizerInterface
         return $this->frontend->withAddonDesignFlows($directory, $manifest, function () use ($directory, $code): array {
             $counts = ['schemas' => 0, 'configs' => 0, 'dicts' => 0, 'notices' => 0, 'admin_menus' => 0, 'admin_resources' => 0];
             $ownerCode = strtolower($code);
-            $schemaKeys = [];
-            $configKeys = [];
             $schemaFiles = $this->schemaSources->discoverDirectory(
                 $directory.'/database/schemas',
                 'addon',
@@ -75,15 +73,9 @@ final class ResourceSynchronizer implements ResourceSynchronizerInterface
                     ['resource_key' => $blocked[0]['resource'], 'risk' => $blocked[0]['risk']] + $guidance->details
                 );
             }
-            foreach ($results as $result) {
-                $schemaKey = $result['resource'];
-                $storedResource = Resource::query()->where('resource_key', $schemaKey)->first();
-                if ($storedResource?->status === 'disabled') {
-                    $this->resources->enableResource($schemaKey);
-                }
-                $schemaKeys[] = $schemaKey;
-                $counts['schemas']++;
-            }
+            $schemaKeys = array_column($results, 'resource');
+            $counts['schemas'] = count($results);
+            $this->syncAddonStatus($ownerCode, $schemaKeys, true);
             $presetFiles = $this->schemaSources->discoverDirectory(
                 $directory.'/database/schema-presets',
                 'addon',
@@ -92,36 +84,21 @@ final class ResourceSynchronizer implements ResourceSynchronizerInterface
             );
             $counts['schemas'] += $this->schemaSynchronizer->syncCustomPresets($presetFiles);
             // Schema 发布自行维护元数据事务；DDL 必须在其余资源的事务之外执行。
-            return $this->database->transaction(function () use ($directory, $code, $ownerCode, $schemaKeys, $configKeys, $counts): array {
+            return $this->database->transaction(function () use ($directory, $code, $ownerCode, $schemaKeys, $counts): array {
+                $inputs = [];
                 foreach ($this->jsonFiles($directory.'/resources', 'config.') as $path) {
-                    $definitions = $this->objectOrList($path);
-                    foreach ($definitions as $definition) {
-                        $definition['owner_type'] = 'addon';
-                        $definition['owner_code'] = $ownerCode;
-                        $this->configs->syncDefinition($definition);
-                        $configKeys[] = (string) ($definition['config_key'] ?? '');
-                        $counts['configs']++;
-                    }
+                    array_push($inputs, ...$this->objectOrList($path));
                 }
+                $configKeys = array_keys($this->configs->syncDefinitions('addon', $ownerCode, $inputs));
+                $counts['configs'] = count($inputs);
                 $menuResult = $this->menus->syncAddon($directory, $code);
                 $counts['admin_menus'] = count($menuResult['menu_keys']);
                 $counts['admin_resources'] = count($menuResult['resource_keys']);
                 $counts['dicts'] = $this->dictionaries->syncAddon($directory, $ownerCode);
                 $counts['notices'] = $this->notices->syncAddon($directory, $ownerCode);
-                $schemaQuery = Resource::query()->where(['owner_type' => 'addon', 'owner_code' => $ownerCode]);
-                if ($schemaKeys !== []) {
-                    $schemaQuery->whereNotIn('resource_key', $schemaKeys);
-                }
-                $schemaQuery->where('source_type', 'code');
-                foreach ($schemaQuery->get() as $resource) {
-                    $this->resources->disableResource((string) $resource->resource_key);
-                }
+                $this->syncAddonStatus($ownerCode, $schemaKeys, false);
 
-                $configQuery = ConfigDefinition::query()->where(['owner_type' => 'addon', 'owner_code' => $ownerCode]);
-                if ($configKeys !== []) {
-                    $configQuery->whereNotIn('config_key', $configKeys);
-                }
-                $configQuery->update(['status' => false]);
+                $this->configs->deactivateMissingDefinitions('addon', $ownerCode, $configKeys);
 
                 return $counts;
             });
@@ -133,13 +110,33 @@ final class ResourceSynchronizer implements ResourceSynchronizerInterface
     {
         $ownerCode = strtolower($code);
         $this->database->transaction(function () use ($ownerCode): void {
-            foreach (Resource::query()->where(['owner_type' => 'addon', 'owner_code' => $ownerCode])->where('source_type', 'code')->get() as $resource) {
-                $this->resources->disableResource((string) $resource->resource_key);
-            }
+            $this->syncAddonStatus($ownerCode, [], false);
             $this->menus->deactivateAddon($ownerCode);
             $this->dictionaries->deactivate('plugin', $ownerCode);
             $this->notices->deactivate('addon', $ownerCode);
         });
+    }
+
+    private function syncAddonStatus(string $owner, array $declared, bool $enable): void
+    {
+        if ($this->resources instanceof ResourceService) {
+            $this->resources->syncAddonStatus($owner, $declared, $enable);
+            return;
+        }
+        // 自定义生命周期服务仍通过其公开的单资源启停接口执行副作用。
+        $query = Resource::query()->where(['owner_type' => 'addon', 'owner_code' => $owner]);
+        if ($enable) {
+            $query->where('status', 'disabled')->whereIn('resource_key', $declared);
+        } else {
+            $query->where('source_type', 'code')->whereNotIn('resource_key', $declared);
+        }
+        foreach ($query->select(['id', 'resource_key'])->lazyById(300) as $resource) {
+            if ($enable) {
+                $this->resources->enableResource($resource->resource_key);
+            } else {
+                $this->resources->disableResource($resource->resource_key);
+            }
+        }
     }
 
     /** @return array<int, string> */

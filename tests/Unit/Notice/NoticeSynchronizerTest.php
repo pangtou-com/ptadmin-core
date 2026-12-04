@@ -89,11 +89,27 @@ PHP);
         });
         Container::setInstance(new Container());
 
-        $synchronizer = new NoticeSynchronizer($capsule->getDatabaseManager(), new NoticeRegistry());
+        $synchronizer = new NoticeSynchronizer($capsule->getDatabaseManager(), $registry = new NoticeRegistry());
         self::assertSame(2, $synchronizer->syncAddon($this->root, 'Demo-Addon'));
         self::assertSame('demo-addon', $connection->table('notice_scenes')->value('source_code'));
         self::assertSame('demo-addon.email', $connection->table('notice_channels')->value('code'));
         self::assertSame('html', $connection->table('notice_channels')->value('editor'));
+
+        foreach ([10, 100] as $size) {
+            $registry->beginOwner('system', 'ptadmin');
+            foreach (range(1, $size) as $id) {
+                $registry->scene('test.scene'.$id, '通知'.$id)->channels(['email']);
+            }
+            $registry->endOwner();
+            $synchronizer->syncCore();
+            $connection->enableQueryLog();
+            $connection->flushQueryLog();
+            self::assertSame($size + 2, $synchronizer->syncCore());
+            $queries = $connection->getQueryLog();
+            $connection->disableQueryLog();
+            self::assertCount(2, array_filter($queries, static fn ($query) => str_starts_with($query['query'], 'select')));
+            self::assertSame($size, $connection->table('notice_scenes')->where('source_type', 'system')->where('enabled', true)->count());
+        }
 
         $synchronizer->deactivate('addon', 'Demo-Addon');
         self::assertSame(0, (int) $connection->table('notice_scenes')->value('enabled'));

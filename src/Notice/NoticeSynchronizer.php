@@ -77,6 +77,7 @@ final class NoticeSynchronizer
             $scenes = $this->registry->scenesFor($sourceType, $sourceCode);
             $channels = $this->registry->channelsFor($sourceType, $sourceCode);
             $codes = [];
+            $rows = [];
             foreach ($scenes as $scene) {
                 $code = strtolower(trim((string) ($scene['code'] ?? '')));
                 if ($code === '' || isset($codes[$code])) {
@@ -84,10 +85,6 @@ final class NoticeSynchronizer
                 }
                 $this->assertScene($scene, $code);
                 $codes[$code] = true;
-                $existing = $database->table('notice_scenes')->where('code', $code)->first();
-                if ($existing && ((string) $existing->source_type !== $sourceType || (string) $existing->source_code !== $sourceCode)) {
-                    throw new NoticeDefinitionException('通知场景编码已属于其他来源：'.$code, 'notice_owner_conflict');
-                }
                 $attributes = [
                     'source_type' => $sourceType,
                     'source_code' => $sourceCode,
@@ -103,17 +100,16 @@ final class NoticeSynchronizer
                     'enabled' => true,
                     'updated_at' => time(),
                 ];
-                if (!$existing) {
-                    $attributes['created_at'] = time();
-                }
-                $database->table('notice_scenes')->updateOrInsert(['code' => $code], $attributes);
+                $rows[$code] = ['code' => $code, 'created_at' => time()] + $attributes;
             }
+            $this->storeDefinitions('notice_scenes', $rows, $sourceType, $sourceCode);
             $query = $database->table('notice_scenes')->where(['source_type' => $sourceType, 'source_code' => $sourceCode]);
             if ($codes !== []) {
                 $query->whereNotIn('code', array_keys($codes));
             }
             $query->update(['enabled' => false, 'updated_at' => time()]);
             $registeredChannels = [];
+            $rows = [];
             foreach ($channels as $channel) {
                 $channelCode = trim((string) ($channel['code'] ?? ''));
                 $editor = (string) ($channel['editor'] ?? '');
@@ -130,10 +126,6 @@ final class NoticeSynchronizer
                     throw new NoticeDefinitionException('站内信渠道由 Core 内置，插件不能重复注册。', 'notice_in_app_channel_reserved');
                 }
                 $registeredChannels[$channelCode] = true;
-                $existing = $database->table('notice_channels')->where('code', $channelCode)->first();
-                if ($existing && ((string) $existing->source_type !== $sourceType || (string) $existing->source_code !== $sourceCode)) {
-                    throw new NoticeDefinitionException('发送渠道编码已属于其他来源：'.$channelCode, 'notice_owner_conflict');
-                }
                 $attributes = [
                     'source_type' => $sourceType,
                     'source_code' => $sourceCode,
@@ -143,12 +135,10 @@ final class NoticeSynchronizer
                     'enabled' => true,
                     'updated_at' => time(),
                 ];
-                if (!$existing) {
-                    $attributes['created_at'] = time();
-                }
-                $database->table('notice_channels')->updateOrInsert(['code' => $channelCode], $attributes);
+                $rows[$channelCode] = ['code' => $channelCode, 'created_at' => time()] + $attributes;
             }
-            $channelCodes = array_column($channels, 'code');
+            $this->storeDefinitions('notice_channels', $rows, $sourceType, $sourceCode);
+            $channelCodes = array_keys($registeredChannels);
             $staleChannels = $database->table('notice_channels')->where([
                 'source_type' => $sourceType,
                 'source_code' => $sourceCode,
@@ -160,6 +150,30 @@ final class NoticeSynchronizer
 
             return count($scenes) + count($channels);
         });
+    }
+
+    /** 已存在的编码须先核对归属。新编码单独插入，唯一约束可防止并发同步覆盖其他来源。 */
+    private function storeDefinitions(string $table, array $rows, string $sourceType, string $sourceCode): void
+    {
+        $database = $this->database->connection();
+        foreach (array_chunk($rows, 500, true) as $batch) {
+            $stored = $database->table($table)->whereIn('code', array_keys($batch))->orderBy('code')->lockForUpdate()
+                ->get(['code', 'source_type', 'source_code'])->keyBy('code')->all();
+            foreach ($stored as $record) {
+                if ($record->source_type !== $sourceType || $record->source_code !== $sourceCode) {
+                    throw new NoticeDefinitionException('通知编码已属于其他来源：'.$record->code, 'notice_owner_conflict');
+                }
+            }
+            $new = array_diff_key($batch, $stored);
+            foreach (array_chunk($new, 50) as $chunk) {
+                $database->table($table)->insert($chunk);
+            }
+            $updates = array_intersect_key($batch, $stored);
+            foreach (array_chunk($updates, 50) as $chunk) {
+                $columns = array_diff(array_keys($chunk[0]), ['code', 'created_at', 'source_type', 'source_code']);
+                $database->table($table)->upsert($chunk, ['code'], array_values($columns));
+            }
+        }
     }
 
     /** @param array<string, mixed> $scene */

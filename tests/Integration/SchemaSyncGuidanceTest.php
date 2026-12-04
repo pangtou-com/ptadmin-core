@@ -243,6 +243,48 @@ final class SchemaSyncGuidanceTest extends TestCase
         self::assertStringNotContainsString('raw secret', $safe['message']);
     }
 
+    public function testUnchangedFilesAndExistingPresetsUseOneScopedRead(): void
+    {
+        $sync = app(SchemaFileSynchronizer::class);
+        foreach ([10, 100] as $size) {
+            $directory = $this->root.'/resync'.$size;
+            mkdir($directory, 0700, true);
+            $files = [];
+            foreach (range(1, $size) as $i) {
+                $name = 'resync_'.$size.'_'.$i;
+                $this->writeSchema($directory, $name);
+                if ($i % 2 === 0) {
+                    $path = $directory.'/demo.'.$name.'.schema.json';
+                    $body = json_decode(file_get_contents($path), true, flags: JSON_THROW_ON_ERROR);
+                    unset($body['table_name']);
+                    file_put_contents($path, json_encode($body, JSON_THROW_ON_ERROR));
+                }
+                $files[] = ['path' => $directory.'/demo.'.$name.'.schema.json', 'relative_path' => $name,
+                    'owner_type' => 'app', 'owner_code' => 'host', 'source' => 'app'];
+            }
+            $drafts = $sync->sync($files, true, false);
+            DB::enableQueryLog();
+            DB::flushQueryLog();
+            self::assertSame($drafts, $sync->sync($files, true, false));
+            self::assertCount(1, DB::getQueryLog());
+            DB::disableQueryLog();
+            $created = $sync->sync($files, false, false);
+            self::assertSame(['published'], array_values(array_unique(array_column($created, 'status'))));
+            DB::enableQueryLog();
+            DB::flushQueryLog();
+            try {
+                $result = $sync->sync($files, false, false);
+                self::assertCount(1, DB::getQueryLog());
+                self::assertSame(0, $sync->syncCustomPresets($files));
+                self::assertCount(2, DB::getQueryLog());
+            } finally {
+                DB::disableQueryLog();
+            }
+            self::assertSame(['unchanged'], array_values(array_unique(array_column($result, 'status'))));
+            self::assertSame(array_column($created, 'checksum'), array_column($result, 'checksum'));
+        }
+    }
+
     public function testConfirmedDraftBatchValidationHasConstantQueryCount(): void
     {
         $synchronizer = app(SchemaFileSynchronizer::class);

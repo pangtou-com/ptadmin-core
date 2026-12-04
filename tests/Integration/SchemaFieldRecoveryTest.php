@@ -176,6 +176,62 @@ final class SchemaFieldRecoveryTest extends TestCase
         self::assertSame('需要保留的数据', DB::table('test_recovery')->value('notes'));
     }
 
+    public function testPublishingProjectsTenAndOneHundredFieldsInBatches(): void
+    {
+        foreach ([10, 100] as $size) {
+            $name = 'projection'.$size;
+            $key = 'test.'.$name;
+            $this->resources->createResource(['namespace' => 'test', 'name' => $name, 'title' => '投影测试', 'source_type' => 'studio']);
+            $fields = array_map(static fn ($i) => ['name' => 'field_'.$i, 'type' => 'string', 'label' => '字段'.$i,
+                'listable' => false, 'persisted' => true], range(1, $size));
+            $this->resources->saveDraftSchema(['resource' => $key, 'schema' => ['name' => $name, 'title' => $name, 'fields' => $fields]]);
+            $this->publish->checkDraft(['resource' => $key]);
+            DB::enableQueryLog();
+            DB::flushQueryLog();
+            $this->publish->publishDraft(['resource' => $key]);
+            $queries = array_column(DB::getQueryLog(), 'query');
+            DB::disableQueryLog();
+            self::assertCount((int) ceil($size / 40), array_filter($queries,
+                static fn ($sql) => str_starts_with($sql, 'insert') && str_contains($sql, 'schema_field_projections')));
+            $id = Resource::query()->where('resource_key', $key)->value('id');
+            $projected = DB::table('schema_field_projections')->where('resource_id', $id)->orderBy('sort')->get();
+            self::assertSame(array_column($fields, 'name'), $projected->pluck('name')->all());
+            self::assertEquals(0, $projected->last()->listable);
+        }
+    }
+
+    public function testAddonStatusChecksTheWholeBatchBeforeCommitting(): void
+    {
+        $service = app(\PTAdmin\Schema\Meta\Service\ResourceService::class);
+        foreach ([10, 100] as $size) {
+            $owner = 'addon'.$size;
+            $keys = [];
+            foreach (range(1, $size) as $i) {
+                $key = $owner.'.item'.$i;
+                $keys[] = $key;
+                $resource = Resource::query()->create(['resource_key' => $key, 'namespace' => $owner, 'name' => 'item'.$i,
+                    'title' => $key, 'table_name' => $owner.'_item'.$i, 'owner_type' => 'addon', 'owner_code' => $owner,
+                    'source_type' => 'code', 'status' => 'disabled']);
+            }
+            foreach ([true, false] as $enable) {
+                DB::enableQueryLog();
+                DB::flushQueryLog();
+                $service->syncAddonStatus($owner, $enable ? $keys : [], $enable);
+                $sql = DB::getQueryLog();
+                DB::disableQueryLog();
+                self::assertCount(3, $sql);
+                self::assertSame($size, Resource::query()->where('owner_code', $owner)->where('status', $enable ? 'active' : 'disabled')->count());
+            }
+            $task = PublishTask::query()->create(['resource_id' => $resource->id, 'version_id' => 1, 'status' => 'running']);
+            $this->assertSchemaError('publish_in_progress', fn () => $service->syncAddonStatus($owner, $keys, true));
+            self::assertSame($size, Resource::query()->where('owner_code', $owner)->where('status', 'disabled')->count());
+            $task->delete();
+            $resource->update(['status' => 'archived']);
+            $this->assertSchemaError('resource_archived', fn () => $service->syncAddonStatus($owner, [], false));
+            self::assertSame('active', Resource::query()->where('resource_key', 'test.recovery')->value('status'));
+        }
+    }
+
     public function testRunningPublicationBlocksStatusChangesAndDraftOperations(): void
     {
         $draft = $this->resources->beginDraftEdit('test.recovery')->toArray();

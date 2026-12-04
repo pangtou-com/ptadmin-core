@@ -32,16 +32,12 @@ final class RuntimeRegistryValidator
         $resources = (array) ($descriptor['resources'] ?? []);
         $diagnostics = [];
         $reserved = ['list', 'view', 'create', 'update', 'delete', 'restore', 'purge'];
-        $storedResources = [];
-        foreach (Resource::all() as $resource) {
-            $storedResources[$resource->resource_key] = $resource;
-        }
-        $activeSchemas = [];
-        foreach (ResourceVersion::all() as $version) {
-            if ($version->status === 'active' && !isset($activeSchemas[$version->resource_id])) {
-                $activeSchemas[$version->resource_id] = $version;
-            }
-        }
+        $storedResources = Resource::query()
+            ->when($resourceKeys !== null, static fn ($query) => $query->whereIn('resource_key', $resourceKeys))
+            ->get(['id', 'status', 'resource_key'])->keyBy('resource_key')->all();
+        $activeSchemas = ResourceVersion::query()->where('status', 'active')
+            ->whereIntegerInRaw('resource_id', array_column($storedResources, 'id'))
+            ->get(['resource_id', 'schema_json'])->keyBy('resource_id');
         $resourceKeys = $resourceKeys === null
             ? array_values(array_unique([...array_keys($resources), ...array_keys($storedResources)]))
             : array_values(array_unique($resourceKeys));

@@ -354,11 +354,12 @@ final class ResourceService implements \PTAdmin\Schema\Contracts\ResourceService
             if ($resource->status !== 'draft' || (int) $resource->active_version_id !== 0) {
                 throw $this->draftDeletionError($resource, 'published or lifecycle-managed resources cannot be deleted');
             }
-            $versions = $resource->versions()->lockForUpdate()->get();
+            $versions = $resource->versions()->lockForUpdate()->limit(2)->get(['id', 'status']);
             if ($versions->count() !== 1 || $versions->first()->status !== 'draft') {
                 throw $this->draftDeletionError($resource, 'resource version history is not an initial draft');
             }
-            $tasks = PublishTask::query()->where('version_id', $versions->first()->id)->lockForUpdate()->get();
+            $tasks = PublishTask::query()->where('version_id', $versions->first()->id)->lockForUpdate()
+                ->select(['id', 'status', 'migration_result_json'])->lazyById(250);
             foreach ($tasks as $task) {
                 if ($task->status === 'running') {
                     throw $this->draftDeletionError($resource, 'resource publish task is still running');
@@ -373,6 +374,31 @@ final class ResourceService implements \PTAdmin\Schema\Contracts\ResourceService
             PublishTask::query()->where('resource_id', $resource->id)->delete();
             $resource->versions()->delete();
             $resource->delete();
+        });
+    }
+
+    /** 锁定本插件的声明集合，批量恢复已停用的模型或停用本次移除的模型。 */
+    public function syncAddonStatus(string $ownerCode, array $declared, bool $enable): void
+    {
+        DB::transaction(function () use ($ownerCode, $declared, $enable): void {
+            $query = Resource::query()->where(['owner_type' => 'addon', 'owner_code' => $ownerCode]);
+            if ($enable) {
+                $query->whereIn('source_type', ['code', ''])->where('status', 'disabled')->whereIn('resource_key', $declared);
+            } else {
+                $query->where('source_type', 'code')->whereNotIn('resource_key', $declared);
+            }
+            $query->select(['id', 'resource_key', 'status'])->lockForUpdate()->chunkById(300, function ($resources) use ($enable): void {
+                $archived = $resources->firstWhere('status', 'archived');
+                if ($archived !== null) {
+                    throw $this->error('resource_archived', 'resource is archived', 'resource', ['resource_key' => $archived->resource_key]);
+                }
+                $ids = $resources->modelKeys();
+                if (PublishTask::query()->whereIntegerInRaw('resource_id', $ids)->where('status', 'running')->lockForUpdate()->first(['id'])) {
+                    throw $this->error('publish_in_progress', '资源正在发布，不能改变模型状态。', 'resource');
+                }
+                $status = $enable ? 'active' : 'disabled';
+                Resource::query()->whereIntegerInRaw('id', $ids)->where('status', '!=', $status)->update(['status' => $status]);
+            });
         });
     }
 

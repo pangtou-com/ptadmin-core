@@ -9,7 +9,10 @@ use PTAdmin\Schema\Contract\SchemaError;
 use PTAdmin\Schema\Contract\ValidationIssue;
 use PTAdmin\Schema\Contracts\PublishServiceInterface;
 use PTAdmin\Schema\Contracts\ResourceServiceInterface;
+use PTAdmin\Schema\Meta\Models\PublishTask;
 use PTAdmin\Schema\Meta\Models\Resource;
+use PTAdmin\Schema\Meta\Models\ResourceVersion;
+use PTAdmin\Schema\Meta\Service\ResourceService;
 use PTAdmin\Schema\Runtime\RuntimeCacheStore;
 use PTAdmin\Schema\Runtime\RuntimeRegistry;
 use PTAdmin\Schema\Runtime\RuntimeRegistryValidator;
@@ -35,23 +38,29 @@ final class SchemaFileSynchronizer
     public function sync(array $files, bool $draftOnly = false, bool $validateRuntime = true): array
     {
         $definitions = $this->loadAll($files);
+        $unchanged = $this->resources instanceof ResourceService ? $this->unchangedCodeResources($definitions) : [];
         $results = [];
         $confirmations = [];
         foreach ($definitions as $definition) {
             $resourceKey = $definition['resource'];
-            $sync = $this->resources->syncCodeResource([
-                'resource' => $resourceKey,
-                'schema' => $definition['schema']->toArray(),
-                'table_name' => $definition['table_name'],
-                'migration_owner' => $definition['migration_owner'],
-                'owner_type' => $definition['owner_type'],
-                'owner_code' => $definition['owner_code'],
-                'summary' => ['path' => $definition['path'], 'source' => $definition['source']],
-            ]);
-            $checksum = (string) ($sync->version?->checksum ?? '');
-            $resource = Resource::query()->where('resource_key', $resourceKey)->firstOrFail();
-            $active = $resource->versions()->where('status', 'active')->first();
-            if ($active && hash_equals((string) $active->checksum, $checksum)) {
+            if (isset($unchanged[$resourceKey])) {
+                [$checksum, $activeMatches] = $unchanged[$resourceKey];
+            } else {
+                $sync = $this->resources->syncCodeResource([
+                    'resource' => $resourceKey,
+                    'schema' => $definition['schema']->toArray(),
+                    'table_name' => $definition['table_name'],
+                    'migration_owner' => $definition['migration_owner'],
+                    'owner_type' => $definition['owner_type'],
+                    'owner_code' => $definition['owner_code'],
+                    'summary' => ['path' => $definition['path'], 'source' => $definition['source']],
+                ]);
+                $checksum = (string) ($sync->version?->checksum ?? '');
+                $activeMatches = ($sync->version->status ?? '') === 'active' || ResourceVersion::query()
+                    ->whereIn('resource_id', Resource::query()->select('id')->where('resource_key', $resourceKey))
+                    ->where('status', 'active')->where('checksum', $checksum)->exists();
+            }
+            if ($activeMatches) {
                 $results[] = $this->result($definition, 'unchanged', 'safe', $checksum);
                 continue;
             }
@@ -109,14 +118,56 @@ final class SchemaFileSynchronizer
         return $results;
     }
 
+    /** 仅跳过内容和归属均相同的写入。已有未发布草稿仍须执行后续校验和发布流程。 */
+    private function unchangedCodeResources(array $definitions): array
+    {
+        $matches = [];
+        foreach (array_chunk($definitions, 300) as $batch) {
+            $versions = ResourceVersion::query()->select('checksum')->whereColumn('resource_id', 'schema_resources.id');
+            $stored = Resource::query()->whereIn('resource_key', array_column($batch, 'resource'))
+                ->where('source_type', 'code')
+                ->select(['resource_key', 'owner_type', 'owner_code', 'table_name', 'migration_owner', 'status'])
+                ->addSelect(['active_checksum' => (clone $versions)->where('status', 'active')->limit(1),
+                    'draft_checksum' => (clone $versions)->where('status', 'draft')->limit(1),
+                    'running_task' => PublishTask::query()->select('id')->whereColumn('resource_id', 'schema_resources.id')
+                        ->where('status', 'running')->limit(1)])
+                ->toBase()->get()->keyBy('resource_key');
+            foreach ($batch as $definition) {
+                $key = $definition['resource'];
+                $row = $stored->get($key);
+                if ($row === null || !in_array($row->owner_type, ['core', 'app', 'addon'], true)
+                    || $row->owner_code === '' || $row->owner_type !== $definition['owner_type']
+                    || $row->owner_code !== $definition['owner_code']
+                    || ($definition['table_name'] !== '' && $row->table_name !== $definition['table_name'])
+                    || $row->migration_owner !== $definition['migration_owner']) {
+                    continue;
+                }
+                $checksum = $definition['schema']->checksum();
+                $activeMatches = $row->active_checksum === $checksum;
+                $draftCanBeReused = $row->draft_checksum === $checksum && $row->status !== 'archived' && $row->running_task === null;
+                if (($row->draft_checksum === null && $activeMatches) || $draftCanBeReused) {
+                    $matches[$key] = [$checksum, $activeMatches];
+                }
+            }
+        }
+        return $matches;
+    }
+
     /** Create and publish missing user-editable resources from addon presets without replacing existing resources. */
     public function syncCustomPresets(array $files): int
     {
         $created = 0;
+        $presets = [];
         foreach ($files as $file) {
-            $definition = $this->loader->resourceFromFile($file['path']);
+            $presets[] = $this->loader->resourceFromFile($file['path']) + $file;
+        }
+        $existing = [];
+        foreach (array_chunk(array_column($presets, 'resource'), 300) as $keys) {
+            $existing += array_fill_keys(Resource::query()->whereIn('resource_key', $keys)->pluck('resource_key')->all(), true);
+        }
+        foreach ($presets as $definition) {
             $resourceKey = $definition['resource'];
-            if (Resource::query()->where('resource_key', $resourceKey)->exists()) {
+            if (isset($existing[$resourceKey])) {
                 continue;
             }
             $schema = $definition['schema'];
@@ -127,8 +178,8 @@ final class SchemaFileSynchronizer
                 'title' => $body['title'],
                 'description' => $body['description'] ?? '',
                 'source_type' => 'custom',
-                'owner_type' => $file['owner_type'],
-                'owner_code' => $file['owner_code'],
+                'owner_type' => $definition['owner_type'],
+                'owner_code' => $definition['owner_code'],
                 'table_name' => $definition['table_name'],
                 'migration_owner' => $definition['migration_owner'],
                 'design_flow_id' => $definition['metadata']['design_flow_id'] ?? '',
@@ -143,6 +194,7 @@ final class SchemaFileSynchronizer
             if ($published->task->status !== 'succeeded') {
                 throw new RuntimeException('Schema preset initial publication did not finish: '.$resourceKey);
             }
+            $existing[$resourceKey] = true;
             $created++;
         }
 

@@ -100,9 +100,9 @@ final class CloudController extends Controller
                 throw new CloudException('云市场授权发起人已无权继续操作。', 'forbidden');
             }
             $this->access->assertFounder($admin);
-            $origin = collect(app(SessionManager::class)->forSubject($pending['subject_type'], $admin->getKey(), $pending['guard_name']))->firstWhere('id', $pending['session_id']);
-            $now = gmdate('Y-m-d H:i:s');
-            if ($origin === null || $origin['revoked_at'] !== null || $origin['expires_at'] <= $now || $origin['absolute_expires_at'] <= $now) {
+            if (!app(SessionManager::class)->isActiveForSubject(
+                $pending['session_id'], $pending['subject_type'], $admin->getKey(), $pending['guard_name'],
+            )) {
                 throw new CloudException('发起授权的管理员会话已失效，请重新登录。', 'unauthorized');
             }
             $session = $this->client->exchangeAuthorizationCode($code, $pending['verifier'], (string) ($pending['redirect_uri'] ?? ''));

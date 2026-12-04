@@ -269,6 +269,23 @@ final class NoticeManager
     ): array {
         $prepared = [];
         $allowedTypes = $this->decodeArray($scene->channels ?? null);
+        $codes = [];
+        $types = [];
+        foreach ($targets as $target) {
+            if ($target->channel !== null) {
+                $codes[$target->channel] = $target->channel;
+            } elseif ($target->type !== null) {
+                $types[$target->type] = $target->type;
+            }
+        }
+        $channels = $this->templates->channelsForScene((int) $scene->id, $locale, array_values($codes), array_values($types));
+        $candidates = [];
+        foreach ($channels as $channel) {
+            if ($channel->enabled && $channel->template_enabled) {
+                $candidates[$channel->type][] = $channel->code;
+            }
+        }
+        $rendered = [];
         foreach ($targets as $target) {
             $channel = $target->channel;
             if ($channel === null) {
@@ -288,10 +305,12 @@ final class NoticeManager
                     action: $action,
                     receiver: $target->receiver ?? $receiver,
                 );
-                $channel = $this->router->select($context, $this->candidateChannels((int) $scene->id, $type, $locale));
+                $channel = $this->router->select($context, $candidates[$type] ?? []);
             }
 
-            $template = $this->templates->resolve((string) $scene->code, $channel, $locale, $parameters, $action);
+            $template = $rendered[$channel] ??= $this->templates->resolveLoadedChannel(
+                $scene, $channel, $channels->get($channel), $locale, $parameters, $action,
+            );
             if ($target->type !== null && $template->channelType !== $target->type) {
                 throw new NoticeSendingException('指定渠道类型与实际发送渠道不一致。', 'notice_channel_type_mismatch', [
                     'channel' => $channel,
@@ -316,29 +335,6 @@ final class NoticeManager
         return $prepared;
     }
 
-    /** @return list<string> */
-    private function candidateChannels(int $sceneId, string $type, string $locale): array
-    {
-        $channels = $this->database->table('notice_channels')
-            ->where('type', $type)
-            ->where('enabled', true)
-            ->orderBy('id')
-            ->pluck('code');
-        $candidates = [];
-        foreach ($channels as $channel) {
-            $channel = (string) $channel;
-            if ($this->database->table('notice_templates')->where([
-                'scene_id' => $sceneId,
-                'channel' => $channel,
-                'locale' => $locale,
-                'enabled' => true,
-            ])->exists()) {
-                $candidates[] = $channel;
-            }
-        }
-
-        return $candidates;
-    }
 
     private function insertInAppMessage(object $scene, NoticeReceiver $receiver, ResolvedNoticeTemplate $template): int
     {

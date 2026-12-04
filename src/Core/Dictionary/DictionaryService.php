@@ -132,9 +132,7 @@ final class DictionaryService
             throw new DictionaryException('代码声明的字典不能删除。', 'dictionary_locked', 403);
         }
         DB::transaction(function () use ($definition): void {
-            foreach ($this->itemQuery($definition)->get() as $item) {
-                $item->delete();
-            }
+            $this->itemQuery($definition)->delete();
             $definition->delete();
         });
     }
@@ -230,6 +228,39 @@ final class DictionaryService
         }
 
         return $definition;
+    }
+
+    /** 按请求时的字典和值映射，字符串比较沿用数据库字段的排序规则。 */
+    public function itemsByRequestedValues(array $valuesByDictionary, bool $includeHistorical): array
+    {
+        $pairs = [];
+        foreach ($valuesByDictionary as $dictId => $values) {
+            foreach (array_unique($values) as $value) {
+                $pairs[] = [(int) $dictId, $value];
+            }
+        }
+        $matches = [];
+        foreach (array_chunk($pairs, 250) as $batch) {
+            $items = $includeHistorical ? DictionaryItem::withTrashed() : DictionaryItem::query()->where('enabled', true);
+            $builder = $items->getQuery();
+            $requested = null;
+            foreach ($batch as [$id, $value]) {
+                $row = $builder->newQuery()->selectRaw($id.' as lookup_id, ? as lookup_value', [$value]);
+                if ($requested === null) {
+                    $requested = $row;
+                } else {
+                    $requested->unionAll($row);
+                }
+            }
+            $rows = $items->joinSub($requested, 'requested', static function ($join): void {
+                $join->on('admin_dict_items.dict_id', '=', 'requested.lookup_id')
+                    ->on('admin_dict_items.value', '=', 'requested.lookup_value');
+            })->get(['admin_dict_items.*', 'requested.lookup_value']);
+            foreach ($rows as $item) {
+                $matches[$item->dict_id][$item->getAttribute('lookup_value')] = $item;
+            }
+        }
+        return $matches;
     }
 
     public function normalizeValue(mixed $value, string $valueType): string

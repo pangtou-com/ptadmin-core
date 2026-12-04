@@ -284,11 +284,12 @@ final class PublishService implements \PTAdmin\Schema\Contracts\PublishServiceIn
             );
         }
 
+        $tableExists = DatabaseSchema::hasTable($resource->table_name);
         foreach ((array) ($plan['steps'] ?? []) as $step) {
             if (($step['risk'] ?? '') !== 'guarded' || !str_starts_with((string) ($step['key'] ?? ''), 'add_field:')) {
                 continue;
             }
-            if (DatabaseSchema::hasTable($resource->table_name) && DB::table($resource->table_name)->count() > 0) {
+            if ($tableExists && DB::table($resource->table_name)->exists()) {
                 throw $this->error(
                     'migration_failed',
                     'guarded field migration requires existing records to be backfilled first',
@@ -299,9 +300,10 @@ final class PublishService implements \PTAdmin\Schema\Contracts\PublishServiceIn
                     ],
                 );
             }
+            break;
         }
 
-        if (!DatabaseSchema::hasTable($resource->table_name)) {
+        if (!$tableExists) {
             DatabaseSchema::create($resource->table_name, static function ($table) use ($schema): void {
                 $table->bigIncrements('id');
                 $table->dateTime('created_at')->nullable();
@@ -601,16 +603,19 @@ final class PublishService implements \PTAdmin\Schema\Contracts\PublishServiceIn
     {
         $schema = (array) $version->schema_json;
         FieldProjection::query()->where('resource_id', $resource->id)->delete();
-        $count = 0;
+        $rows = [];
         foreach ((array) ($schema['fields'] ?? []) as $index => $field) {
             $type = strtolower((string) ($field['type'] ?? 'string'));
             $spec = in_array($type, ['string', 'number', 'integer', 'boolean', 'date', 'datetime'], true);
             $persisted = (bool) ($field['persisted'] ?? true);
             $extensions = self::projectFieldExtensions($field);
-            FieldProjection::query()->create(['resource_id' => $resource->id, 'version_id' => $version->id, 'name' => $field['name'], 'sort' => $index + 1, 'type' => $type, 'label' => $field['label'] ?? '', 'column_name' => $persisted ? $field['name'] : '', 'persisted' => $persisted, 'multiple' => $field['multiple'] ?? false, 'required' => $field['required'] ?? false, 'readonly' => $field['readonly'] ?? false, 'disabled' => $field['disabled'] ?? false, 'formable' => array_key_exists('formable', $field) ? (bool) $field['formable'] : true, 'listable' => array_key_exists('listable', $field) ? (bool) $field['listable'] : ($persisted && $spec), 'searchable' => array_key_exists('searchable', $field) ? (bool) $field['searchable'] : ($persisted && $spec), 'sortable' => array_key_exists('sortable', $field) && (bool) $field['sortable'], 'extensions' => $extensions ?: null]);
-            $count++;
+            $projection = new FieldProjection(['resource_id' => $resource->id, 'version_id' => $version->id, 'name' => $field['name'], 'sort' => $index + 1, 'type' => $type, 'label' => $field['label'] ?? '', 'column_name' => $persisted ? $field['name'] : '', 'persisted' => $persisted, 'multiple' => $field['multiple'] ?? false, 'required' => $field['required'] ?? false, 'readonly' => $field['readonly'] ?? false, 'disabled' => $field['disabled'] ?? false, 'formable' => array_key_exists('formable', $field) ? (bool) $field['formable'] : true, 'listable' => array_key_exists('listable', $field) ? (bool) $field['listable'] : ($persisted && $spec), 'searchable' => array_key_exists('searchable', $field) ? (bool) $field['searchable'] : ($persisted && $spec), 'sortable' => array_key_exists('sortable', $field) && (bool) $field['sortable'], 'extensions' => $extensions ?: null]);
+            $rows[] = $projection->updateTimestamps()->getAttributes();
         }
-        return $count;
+        foreach (array_chunk($rows, 40) as $batch) {
+            FieldProjection::query()->insert($batch);
+        }
+        return count($rows);
     }
 
     /** @param array<string, mixed> $field @return array<string, mixed> */

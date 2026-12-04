@@ -40,7 +40,28 @@ final class NoticeTemplateResolver
             throw new NoticeResolutionException('通知场景已停用。', 'notice_scene_disabled', ['scene' => $sceneCode]);
         }
 
-        $channel = $this->database->table('notice_channels')->where('code', $channelCode)->first();
+        $channels = $this->channelsForScene((int) $scene->id, $locale, [$channelCode], []);
+        return $this->resolveLoadedChannel($scene, $channelCode, $channels->first(), $locale, $parameters, $action);
+    }
+
+    /** 同时读取显式指定的渠道以及可以参与当前场景路由的渠道。 */
+    public function channelsForScene(int $sceneId, string $locale, array $codes, array $types): \Illuminate\Support\Collection
+    {
+        return $this->database->table('notice_channels as channel')
+            ->leftJoin('notice_templates as template', function ($join) use ($sceneId, $locale): void {
+                $join->on('template.channel', '=', 'channel.code')->where('template.scene_id', $sceneId)->where('template.locale', $locale);
+            })
+            ->whereIn('channel.code', $codes)
+            ->orWhere(function ($query) use ($types): void {
+                $query->whereIn('channel.type', $types)->where('channel.enabled', true)->where('template.enabled', true);
+            })
+            ->orderBy('channel.id')->get(['channel.code', 'channel.type', 'channel.editor', 'channel.enabled',
+                'template.enabled as template_enabled', 'template.mode', 'template.config'])->keyBy('code');
+    }
+
+    public function resolveLoadedChannel(object $scene, string $channelCode, ?object $channel, string $locale, array $parameters, ?array $action): ResolvedNoticeTemplate
+    {
+        $sceneCode = (string) $scene->code;
         if (!$channel) {
             throw new NoticeResolutionException('发送渠道不存在。', 'notice_channel_not_found', ['channel' => $channelCode]);
         }
@@ -57,19 +78,14 @@ final class NoticeTemplateResolver
             ]);
         }
 
-        $template = $this->database->table('notice_templates')->where([
-            'scene_id' => (int) $scene->id,
-            'channel' => $channelCode,
-            'locale' => $locale,
-        ])->first();
-        if (!$template) {
+        if ($channel->template_enabled === null) {
             throw new NoticeResolutionException('指定语言的通知模板不存在。', 'notice_template_not_found', [
                 'scene' => $sceneCode,
                 'channel' => $channelCode,
                 'locale' => $locale,
             ]);
         }
-        if (!(bool) $template->enabled) {
+        if (!(bool) $channel->template_enabled) {
             throw new NoticeResolutionException('通知模板已停用。', 'notice_template_disabled', [
                 'scene' => $sceneCode,
                 'channel' => $channelCode,
@@ -78,11 +94,11 @@ final class NoticeTemplateResolver
         }
 
         $editor = (string) $channel->editor;
-        if ((string) $template->mode !== $editor || !in_array($editor, ['template', 'content', 'message', 'html'], true)) {
+        if ((string) $channel->mode !== $editor || !in_array($editor, ['template', 'content', 'message', 'html'], true)) {
             throw new NoticeResolutionException('通知模板编辑器与发送渠道不一致。', 'notice_template_invalid', [
                 'channel' => $channelCode,
                 'editor' => $editor,
-                'mode' => (string) $template->mode,
+                'mode' => (string) $channel->mode,
             ]);
         }
 
@@ -91,7 +107,7 @@ final class NoticeTemplateResolver
         $resolvedAction = $this->resolveAction($scene->supports ?? null, $action);
         $config = $this->resolveConfig(
             $editor,
-            $this->decodeConfig($template->config ?? null),
+            $this->decodeConfig($channel->config ?? null),
             $parameterDefinitions,
             $validatedParameters,
         );

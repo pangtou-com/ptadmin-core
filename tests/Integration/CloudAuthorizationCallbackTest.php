@@ -102,6 +102,26 @@ final class CloudAuthorizationCallbackTest extends TestCase
         $this->get($callback)->assertStatus(422);
         Http::assertSentCount(2);
     }
+    public function testOnlyTheActiveOriginatingSessionMatches(): void
+    {
+        $sessions = app(SessionManager::class);
+        $id = $sessions->issue(Admin::class, 17, 'admin')->toArray()['session_id'];
+        $sessions->issue(Admin::class, 17, 'admin');
+        self::assertTrue($sessions->isActiveForSubject($id, Admin::class, 17, 'admin'));
+        self::assertFalse($sessions->isActiveForSubject($id, Admin::class, 18, 'admin'));
+        self::assertFalse($sessions->isActiveForSubject($id, Admin::class, 17, 'web'));
+        self::assertFalse($sessions->isActiveForSubject($id, 'member', 17, 'admin'));
+        $record = \Illuminate\Support\Facades\DB::table('ptadmin_sessions')->where('id', $id);
+        foreach (['expires_at', 'absolute_expires_at'] as $field) {
+            $original = $record->value($field);
+            $record->update([$field => gmdate('Y-m-d H:i:s', time() - 60)]);
+            self::assertFalse($sessions->isActiveForSubject($id, Admin::class, 17, 'admin'));
+            $record->update([$field => $original]);
+        }
+        $sessions->revokeByIdForSubject($id, Admin::class, 17, 'admin');
+        self::assertFalse($sessions->isActiveForSubject($id, Admin::class, 17, 'admin'));
+    }
+
     public function testCallbackRejectsAnInitiatorWhoIsNoLongerFounder(): void
     {
         $admin = Admin::query()->forceCreate([

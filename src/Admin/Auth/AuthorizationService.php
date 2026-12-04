@@ -39,7 +39,9 @@ final class AuthorizationService
         if (!$this->identities->permits($admin, $resourceKey, $ability)) {
             return new AuthorizationDecision(false, 'identity_restricted');
         }
-        return $this->evaluate($admin, $ability, $resourceKey, $this->resources(), $this->grantRows($admin), $context);
+        $resources = $this->resources($resourceKey);
+        return $this->evaluate($admin, $ability, $resourceKey, $resources,
+            $this->grantRows($admin, array_column($resources, 'id')), $context);
     }
 
     /** @param list<object> $resources @param list<object> $rows */
@@ -200,10 +202,19 @@ final class AuthorizationService
     }
 
     /** @return list<object> */
-    private function resources(): array
+    private function resources(?string $key = null): array
     {
-        return $this->database->table('admin_resources')
-            ->whereNull('deleted_at')->where('status', 1)->orderBy('sort')->orderBy('id')->get()->all();
+        $active = $this->database->table('admin_resources')->whereNull('deleted_at')->where('status', 1);
+        if ($key !== null) {
+            // 单项授权同时考虑入口、真实目标和同目标别名上的拒绝记录。
+            $target = (clone $active)->where('resource_key', $key)
+                ->where('meta_json->target_resource_key', '!=', '')->select('meta_json->target_resource_key');
+            $active->where(static function ($query) use ($key, $target): void {
+                $query->where('resource_key', $key)->orWhere('meta_json->target_resource_key', $key)
+                    ->orWhereIn('resource_key', $target)->orWhereIn('meta_json->target_resource_key', $target);
+            });
+        }
+        return $active->orderBy('sort')->orderBy('id')->get()->all();
     }
 
     /** @param list<object> $rows @param list<int> $resourceIds @param list<int> $declaredResourceIds @return list<AuthorizationGrant> */
@@ -327,12 +338,13 @@ final class AuthorizationService
     }
 
     /** @return list<object> */
-    private function grantRows(Admin $admin): array
+    private function grantRows(Admin $admin, ?array $resourceIds = null): array
     {
         $identity = $this->identity($admin);
         $roleIds = $identity->roleIds;
         $authorizationSubjectId = $identity->authorizationSubjectId ?? (int) $admin->getKey();
         return $this->database->table('admin_grants')
+            ->when($resourceIds !== null, static fn ($query) => $query->whereIntegerInRaw('resource_id', $resourceIds))
             ->where(function ($query) use ($authorizationSubjectId, $roleIds, $identity): void {
                 $query->whereRaw('1 = 0');
                 if ($identity->directGrants) {

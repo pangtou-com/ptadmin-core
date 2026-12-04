@@ -60,10 +60,8 @@ final class AddonUsagePermissions
     {
         $subjects = $this->subjects($selection);
         $resources = $this->database->table('admin_resources')->whereNull('deleted_at')->where('status', 1)
-            ->where('module', 'addon')->get(['id', 'resource_key', 'meta_json'])->filter(static function (object $resource) use ($code): bool {
-                $meta = json_decode($resource->meta_json, true, 512, JSON_THROW_ON_ERROR);
-                return ($meta['owner_type'] ?? null) === 'addon' && ($meta['owner_code'] ?? null) === $code;
-            });
+            ->where('module', 'addon')->where('meta_json->owner_type', 'addon')->where('meta_json->owner_code', $code)
+            ->get(['id', 'resource_key', 'meta_json']);
         $existing = $this->database->table('admin_grants')->whereIn('resource_id', $resources->pluck('id'))
             ->whereIn('subject_id', array_column($subjects, 'id'))->get(['subject_type', 'subject_id', 'resource_id', 'abilities_json']);
         $configured = [];

@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace PTAdmin\Core\Config;
 
 use Illuminate\Database\DatabaseManager;
-use PTAdmin\Core\Config\Models\ConfigDefinition;
 use RuntimeException;
 
 /**
@@ -27,28 +26,15 @@ final class ApplicationConfigSynchronizer
     public function sync(): array
     {
         return $this->database->transaction(function (): array {
-            $keys = [];
-            $synced = 0;
+            $inputs = [];
             foreach ($this->files() as $path) {
-                foreach ($this->readDefinitions($path) as $definition) {
-                    $definition['owner_type'] = 'app';
-                    $definition['owner_code'] = 'host';
-                    $this->configs->syncDefinition($definition);
-                    $keys[] = (string) $definition['config_key'];
-                    $synced++;
-                }
+                array_push($inputs, ...$this->readDefinitions($path));
             }
+            $keys = array_keys($this->configs->syncDefinitions('app', 'host', $inputs));
 
-            $query = ConfigDefinition::query()->where([
-                'owner_type' => 'app',
-                'owner_code' => 'host',
-            ]);
-            if ($keys !== []) {
-                $query->whereNotIn('config_key', array_values(array_unique($keys)));
-            }
-            $disabled = $query->where('status', true)->update(['status' => false, 'updated_at' => now()]);
+            $disabled = $this->configs->deactivateMissingDefinitions('app', 'host', $keys);
 
-            return ['synced' => $synced, 'disabled' => $disabled];
+            return ['synced' => count($inputs), 'disabled' => $disabled];
         });
     }
 

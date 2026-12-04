@@ -106,10 +106,14 @@ final class TreeService implements \PTAdmin\Schema\Contracts\TreeServiceInterfac
             }
             $root = $this->node($query, $resolved);
         }
-        $rows = $this->filteredTreeRows($query, $resolved);
+        $keyField = $this->keyField($resolved['schema']);
+        $limitedTree = $root !== null || !empty($query['max_depth']);
+        $rows = $limitedTree
+            ? $this->descendantTreeRows($query, $resolved, $root?->{$keyField})
+            : $this->filteredTreeRows($query, $resolved);
         $parentRows = $root === null ? $rows : [...$rows, $root];
-        $parentIds = $this->parentIdsForNodes($resolved['resource']->table_name, $this->keyField($resolved['schema']), $parentRows);
-        $allChildCounts = $this->allChildCounts($query, $resolved);
+        $parentIds = $this->parentIdsForNodes($resolved['resource']->table_name, $keyField, $parentRows, $query['parent_field']);
+        $allChildCounts = $this->allChildCounts($query, $resolved, $limitedTree ? array_column($rows, $keyField) : null);
         $children = $this->groupNodesByParent($rows, $query, $allChildCounts, $parentIds);
         if (array_key_exists('root_id', $query) && $query['root_id'] !== null) {
             $roots = !empty($query['include_root'])
@@ -180,6 +184,11 @@ final class TreeService implements \PTAdmin\Schema\Contracts\TreeServiceInterfac
         if (array_key_exists('before_id', $input) && array_key_exists('after_id', $input)) {
             throw $this->error('invalid_input', 'tree before_id and after_id cannot be used together');
         }
+        return DB::transaction(fn (): array => $this->moveAndReorder($input));
+    }
+
+    private function moveAndReorder(array $input): array
+    {
         $resolved = $this->resolved((string) ($input['resource'] ?? ''));
         $parent = $this->parentField($resolved['schema']);
         $keyField = $this->keyField($resolved['schema']);
@@ -320,7 +329,7 @@ final class TreeService implements \PTAdmin\Schema\Contracts\TreeServiceInterfac
         if (!empty($context['has_soft_deletes'])) {
             $builder->whereNull('deleted_at');
         }
-        $this->applyParentValues($builder, $field, $parents);
+        $this->applyParentValues($builder, $field, $parents, $schema);
         $this->applyFilters($builder, (array) ($context['filters'] ?? []));
         $this->applyStatePolicy($builder, $context, $schema);
         $this->applyScope($builder, (string) $context['resource'], 'list', $schema);
@@ -333,7 +342,7 @@ final class TreeService implements \PTAdmin\Schema\Contracts\TreeServiceInterfac
     }
 
     /** @param mixed $builder @param list<mixed> $parents */
-    private function applyParentValues(mixed $builder, string $field, array $parents): void
+    private function applyParentValues(mixed $builder, string $field, array $parents, object $schema): void
     {
         $rootRequested = false;
         $values = [];
@@ -345,24 +354,12 @@ final class TreeService implements \PTAdmin\Schema\Contracts\TreeServiceInterfac
             }
         }
         $values = array_values($values);
-        $builder->where(function ($nested) use ($field, $rootRequested, $values): void {
-            $hasCondition = false;
+        $builder->where(function ($nested) use ($field, $schema, $rootRequested, $values): void {
             if ($rootRequested) {
-                $nested->where(static function ($roots) use ($field): void {
-                    $roots->whereNull($field)->orWhere($field, 0)->orWhere($field, '');
-                });
-                $hasCondition = true;
+                $nested->whereNull($field)->orWhereIn($field, $this->rootParentValues($schema));
             }
-            if ($values !== []) {
-                if ($hasCondition) {
-                    $nested->orWhereIn($field, $values);
-                } else {
-                    $nested->whereIn($field, $values);
-                }
-                $hasCondition = true;
-            }
-            if (!$hasCondition) {
-                $nested->whereRaw('1 = 0');
+            if ($values !== [] || !$rootRequested) {
+                $nested->orWhereIn($field, $values);
             }
         });
     }
@@ -466,20 +463,41 @@ final class TreeService implements \PTAdmin\Schema\Contracts\TreeServiceInterfac
         $nodeKey = $grammar->wrap('node_key');
         $parentKey = $grammar->wrap('parent_key');
         $baseColumns = implode(', ', [$nodeId, $nodeKey, $parentKey]);
+        $bindings = [];
         if ($descendants) {
-            $anchor = 'select '.$baseColumns.' from '.$eligibleName.' where '.$parentKey.' = ?';
-            $recursive = 'select '.$childName.'.'.$nodeId.', '.$childName.'.'.$nodeKey.', '.$childName.'.'.$parentKey
-                .' from '.$eligibleName.' as '.$childName
+            $columns = $baseColumns;
+            $childColumns = implode(', ', [$childName.'.'.$nodeId, $childName.'.'.$nodeKey, $childName.'.'.$parentKey]);
+            $maxDepth = (int) ($query['max_depth'] ?? 0);
+            if ($maxDepth > 0) {
+                // 包含显式根时，首层后代深度为 1；其余入口的首层均为 0。
+                $firstDepth = $startValue !== null && !empty($query['include_root']) ? 1 : 0;
+                $columns .= ', '.$firstDepth.' as tree_depth';
+                $childColumns .= ', '.$parentName.'.tree_depth + 1';
+            }
+            $anchor = 'select '.$columns.' from '.$eligibleName.' where ';
+            if ($startValue === null) {
+                $rootValues = $this->rootParentValues($schema);
+                $anchor .= '('.$parentKey.' is null or '.$parentKey.' in ('.$grammar->parameterize($rootValues).'))';
+                array_push($bindings, ...$rootValues);
+            } else {
+                $anchor .= $parentKey.' = ?';
+                $bindings[] = $startValue;
+            }
+            $recursive = 'select '.$childColumns.' from '.$eligibleName.' as '.$childName
                 .' inner join '.$chainName.' as '.$parentName.' on '.$childName.'.'.$parentKey.' = '.$parentName.'.'.$nodeKey;
+            if ($maxDepth > 0) {
+                $recursive .= ' where '.$parentName.'.tree_depth < ?';
+                $bindings[] = $maxDepth;
+            }
         } else {
             $anchor = 'select '.$baseColumns.' from '.$eligibleName.' where '.$nodeKey.' = ?';
+            $bindings[] = $startValue;
             $recursive = 'select '.$parentName.'.'.$nodeId.', '.$parentName.'.'.$nodeKey.', '.$parentName.'.'.$parentKey
                 .' from '.$eligibleName.' as '.$parentName
                 .' inner join '.$chainName.' as '.$childName.' on '.$parentName.'.'.$nodeKey.' = '.$childName.'.'.$parentKey;
         }
-        $source = DB::table($table.' as tree_source')
-            ->join('tree_chain', 'tree_source.id', '=', 'tree_chain.node_id')
-            ->select('tree_source.*');
+        $source = DB::table($table.' as tree_source')->select('tree_source.*')
+            ->whereIn('tree_source.id', DB::table('tree_chain')->select('node_id'));
         if ($query !== null && !empty($query['has_order_field'])) {
             $source->orderBy('tree_source.'.$this->orderField($schema));
         }
@@ -487,7 +505,7 @@ final class TreeService implements \PTAdmin\Schema\Contracts\TreeServiceInterfac
         $sql = 'with recursive '.$eligibleName.' as ('.$eligible->toSql().'), '.$chainName.' as ('
             .$anchor.' union '.$recursive.') '.$source->toSql();
 
-        return DB::select($sql, [...$eligible->getBindings(), $startValue, ...$source->getBindings()]);
+        return DB::select($sql, [...$eligible->getBindings(), ...$bindings, ...$source->getBindings()]);
     }
 
     /** @param list<object> $rows @param array<string, mixed> $context @param array<string, int> $allChildCounts @param array<string, int> $parentIds @return array<string, list<array<string, mixed>>> */
@@ -801,6 +819,13 @@ final class TreeService implements \PTAdmin\Schema\Contracts\TreeServiceInterfac
         return $reachesRoot;
     }
 
+    /** @return list<int|string> */
+    private function rootParentValues(object $schema): array
+    {
+        $parent = collect($schema->fields)->firstWhere('name', $this->parentField($schema));
+        return ($parent['type'] ?? null) === 'string' ? ['0', ''] : [0];
+    }
+
     private function isRootTreeValue(mixed $value): bool
     {
         return $value === null || $value === '' || $value === 0 || $value === '0';
@@ -886,27 +911,25 @@ final class TreeService implements \PTAdmin\Schema\Contracts\TreeServiceInterfac
         if (!DB::getSchemaBuilder()->hasColumn($table, $orderField)) {
             throw $this->error('action_not_available', 'tree order field is not available');
         }
-        DB::transaction(function () use ($table, $parentField, $orderField, $parent, $nodeId, $anchorId, $before, $resourceKey, $schema): void {
-            $siblingsQuery = DB::table($table)
-                ->where(function ($builder) use ($parentField, $parent): void {
-                    if ($this->isRootTreeValue($parent)) {
-                        $builder->whereNull($parentField)->orWhere($parentField, 0)->orWhere($parentField, '');
-                        return;
-                    }
-                    $builder->where($parentField, $parent);
-                });
-            $this->applyScope($siblingsQuery, $resourceKey, 'update', $schema);
-            $siblings = $siblingsQuery->orderBy($orderField)->orderBy('id')->lockForUpdate()->pluck('id')->map(static fn ($id): int => (int) $id)->all();
-            $siblings = array_values(array_filter($siblings, static fn (int $id): bool => $id !== $nodeId));
-            $position = array_search($anchorId, $siblings, true);
-            if ($position === false) {
-                throw $this->error('invalid_input', 'tree order anchor must be a sibling');
+        $siblingsQuery = DB::table($table);
+        $this->applyParentValues($siblingsQuery, $parentField, [$parent], $schema);
+        $this->applyScope($siblingsQuery, $resourceKey, 'update', $schema);
+        $siblings = $siblingsQuery->orderBy($orderField)->orderBy('id')->lockForUpdate()->pluck('id')->map(static fn ($id): int => (int) $id)->all();
+        $siblings = array_values(array_filter($siblings, static fn (int $id): bool => $id !== $nodeId));
+        $position = array_search($anchorId, $siblings, true);
+        if ($position === false) {
+            throw $this->error('invalid_input', 'tree order anchor must be a sibling');
+        }
+        array_splice($siblings, $position + ($before ? 0 : 1), 0, [$nodeId]);
+        foreach (array_chunk($siblings, 250, true) as $batch) {
+            $cases = [];
+            foreach ($batch as $index => $id) {
+                $cases[] = 'when '.$id.' then '.($index + 1);
             }
-            array_splice($siblings, $position + ($before ? 0 : 1), 0, [$nodeId]);
-            foreach ($siblings as $index => $id) {
-                DB::table($table)->where('id', $id)->update([$orderField => $index + 1]);
-            }
-        });
+            DB::table($table)->whereIntegerInRaw('id', $batch)->update([
+                $orderField => DB::raw('case id '.implode(' ', $cases).' end'),
+            ]);
+        }
     }
     private function resolved(string $key): array
     {

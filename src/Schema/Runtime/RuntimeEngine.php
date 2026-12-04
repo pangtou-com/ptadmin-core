@@ -21,6 +21,7 @@ use PTAdmin\Schema\Definition\Schema;
 use PTAdmin\Schema\Extension\ExtensionRegistry;
 use PTAdmin\Schema\Meta\Models\PublishTask;
 use PTAdmin\Schema\Contracts\SchemaAuthorizationInterface;
+use PTAdmin\Schema\Contracts\BatchDictionaryResolverInterface;
 use PTAdmin\Schema\Contracts\DictionaryResolverInterface;
 use PTAdmin\Schema\Contracts\SchemaScopeResolverInterface;
 use PTAdmin\Schema\Contracts\SchemaSubjectContextInterface;
@@ -115,10 +116,7 @@ final class RuntimeEngine implements \PTAdmin\Schema\Contracts\RuntimeEngineInte
         $limit = max(1, min(500, (int) ($query['limit'] ?? 20)));
         $total = (clone $builder)->count();
         $rawRows = $builder->forPage($page, $limit)->get()->map(static fn ($row): array => (array) $row)->all();
-        $referenceLabels = $this->referenceOutputLabels($rawRows, $schema);
-        $mirrorValues = $this->mirrorOutputValues($rawRows, $schema);
-        $rows = array_map(fn (array $row): array => $this->output($row, $schema, $resource->resource_key, $referenceLabels, $mirrorValues), $rawRows);
-        $rows = $this->outputBatch($rows, $schema, $resource->resource_key);
+        $rows = $this->outputRows($rawRows, $schema, $resource->resource_key);
         $context = new RuntimeHookContext($resource->resource_key, 'list.transform', $schema, input: $query);
         if ($snapshot !== null && $this->hasHookBinding($snapshot, $context)) {
             $rows = $this->runtimeExecutor?->transform($snapshot, $context, $rows) ?? $rows;
@@ -159,8 +157,7 @@ final class RuntimeEngine implements \PTAdmin\Schema\Contracts\RuntimeEngineInte
         if (!$row) {
             throw $this->error('record_not_found', 'record not found', ['resource_key' => $query['resource'] ?? '', 'id' => $query['id'] ?? 0]);
         }
-        $item = $this->output((array) $row, $resolved['schema'], $resolved['resource']->resource_key);
-        return ['item' => $this->outputBatch([$item], $resolved['schema'], $resolved['resource']->resource_key)[0]];
+        return ['item' => $this->outputRows([(array) $row], $resolved['schema'], $resolved['resource']->resource_key)[0]];
     }
 
     public function find(string $resourceKey, int $id): array
@@ -620,6 +617,7 @@ final class RuntimeEngine implements \PTAdmin\Schema\Contracts\RuntimeEngineInte
                 }
             }
         }
+        $dictionaryFields = [];
         foreach ($data as $name => $value) {
             if (!isset($fields[$name])) {
                 // Runtime input is a schema whitelist. Undeclared fields are
@@ -636,7 +634,7 @@ final class RuntimeEngine implements \PTAdmin\Schema\Contracts\RuntimeEngineInte
                 $value = $this->normalizeValue($value, (array) ($field['normalize'] ?? []));
                 $value = $this->castValue($value, $field);
                 $this->validateValue($value, $field, $mode);
-                $this->validateOptions($value, $field);
+                $this->validateOptions($value, $field, $dictionaryFields);
                 if (array_key_exists('default', $field)) {
                     $data[$name] = $field['default'];
                 } else {
@@ -651,7 +649,15 @@ final class RuntimeEngine implements \PTAdmin\Schema\Contracts\RuntimeEngineInte
             $value = $this->normalizeValue($value, (array) ($field['normalize'] ?? []));
             $data[$name] = $this->castValue($value, $field);
             $this->validateValue($data[$name], $field, $mode);
-            $this->validateOptions($data[$name], $field);
+            $this->validateOptions($data[$name], $field, $dictionaryFields);
+        }
+        if ($dictionaryFields !== [] && $this->dictionaryResolver instanceof BatchDictionaryResolverInterface) {
+            $errors = $this->dictionaryResolver->selectionErrors($dictionaryFields);
+            foreach ($dictionaryFields as $name => $selection) {
+                if (isset($errors[$name])) {
+                    throw $this->error('invalid_input', $errors[$name], ['field' => $name, 'dictionary' => $selection['code']]);
+                }
+            }
         }
         if ($create) {
             foreach ($fields as $name => $field) {
@@ -726,9 +732,8 @@ final class RuntimeEngine implements \PTAdmin\Schema\Contracts\RuntimeEngineInte
                 $value = $this->slugify($source, (array) ($generator['slug'] ?? []));
                 if (($generator['unique'] ?? true) && $resource) {
                     $base = $value;
-                    for ($n = 2; DB::table($resource->table_name)->where($name, $value)->when($currentId > 0, fn ($q) => $q->where('id', '!=', $currentId))->exists(); $n++) {
-                        $value = $base.'-'.$n;
-                    }
+                    $value = $this->availableGeneratedValue($resource, $name, $currentId, 1,
+                        static fn (int $number) => $number === 1 ? $base : $base.'-'.$number);
                 }
                 $data[$name] = $value;
                 continue;
@@ -741,14 +746,35 @@ final class RuntimeEngine implements \PTAdmin\Schema\Contracts\RuntimeEngineInte
                 $rendered = str_replace(['{yyyy}', '{yy}', '{MM}', '{dd}'], [date('Y'), date('y'), date('m'), date('d')], $pattern);
                 $pad = (int) ($match[1] ?? ($generator['sequence']['pad'] ?? 0));
                 $next = (int) ($generator['sequence']['start'] ?? 1);
-                do {
-                    $token = $pad > 0 ? str_pad((string) $next, $pad, '0', STR_PAD_LEFT) : (string) $next;
-                    $candidate = str_replace($match[0], $token, $rendered);
-                    $next++;
-                } while ($resource && DB::table($resource->table_name)->where($name, $candidate)->when($currentId > 0, fn ($q) => $q->where('id', '!=', $currentId))->exists() && $next < 1000000);
-                $data[$name] = $candidate;
+                $format = static fn (int $number): string => str_replace($match[0],
+                    str_pad((string) $number, max(0, $pad), '0', STR_PAD_LEFT), $rendered);
+                $data[$name] = $resource ? $this->availableGeneratedValue($resource, $name, $currentId, $next, $format, 999999) : $format($next);
             }
         }
+    }
+
+    /** 首选值存在时按连续区间找第一个空位，比较沿用目标列的排序规则。 */
+    private function availableGeneratedValue(Resource $resource, string $field, int $currentId, int $start, callable $format, int $last = PHP_INT_MAX): string
+    {
+        $first = $format($start);
+        $occupied = DB::table($resource->table_name)->when($currentId > 0, static fn ($query) => $query->where('id', '!=', $currentId));
+        if ($start >= $last || !(clone $occupied)->where($field, $first)->exists()) {
+            return $first;
+        }
+        for ($next = $start + 1; $next <= $last;) {
+            $candidates = null;
+            for ($i = 0; $i < 128 && $next <= $last; $i++, $next++) {
+                $row = DB::query()->selectRaw('? as candidate, '.$i.' as position', [$format($next)]);
+                $candidates = $candidates === null ? $row : $candidates->unionAll($row);
+            }
+            $available = DB::query()->fromSub($candidates, 'requested')
+                ->whereNotExists((clone $occupied)->whereColumn($resource->table_name.'.'.$field, 'requested.candidate'))
+                ->orderBy('position')->value('candidate');
+            if ($available !== null) {
+                return (string) $available;
+            }
+        }
+        return $format($last);
     }
 
     private function slugify(string $value, array $config): string
@@ -770,25 +796,78 @@ final class RuntimeEngine implements \PTAdmin\Schema\Contracts\RuntimeEngineInte
 
     private function applyCloneFields(array &$data, array $fields, ?Resource $resource): void
     {
+        if (!$resource) {
+            return;
+        }
+        $clones = [];
+        $groups = [];
         foreach ($fields as $name => $field) {
-            $clone = (array) (($field['extensions'] ?? [])['clone'] ?? []);
-            if ($clone === [] || !$resource) {
+            $clone = $field['extensions']['clone'] ?? [];
+            if (!isset($clone['from_field'], $clone['source_field']) || array_key_exists($name, $data)) {
                 continue;
             }
-            $sourceId = $data[$clone['from_field'] ?? ''] ?? null;
-            if ($sourceId === null || array_key_exists($name, $data)) {
+            $target = (string) ($field['reference']['resource'] ?? '');
+            $key = (string) ($field['reference']['value_field'] ?? 'id');
+            $clones[$name] = [$clone, $target, $key];
+            $groups[$target][$key]['columns'][] = $clone['source_field'];
+            if (isset($data[$clone['from_field']])) {
+                $groups[$target][$key]['values'][] = $data[$clone['from_field']];
+            }
+        }
+        if ($clones === []) {
+            return;
+        }
+        $tables = Resource::query()->whereIn('resource_key', array_keys($groups))->pluck('table_name', 'resource_key');
+        $rows = [];
+        foreach ($groups as $target => $keys) {
+            if (!isset($tables[$target])) {
                 continue;
             }
-            $reference = (array) ($field['reference'] ?? []);
-            $target = Resource::query()->where('resource_key', $reference['resource'] ?? '')->first();
-            if (!$target) {
+            foreach ($keys as $key => $group) {
+                $rows[$target][$key] = $this->referencedRows($tables[$target], $key, $group['values'] ?? [], $group['columns']);
+            }
+        }
+        foreach ($clones as $name => [$clone, $target, $key]) {
+            $value = $data[$clone['from_field']] ?? null;
+            if ($value === null || !isset($tables[$target])) {
                 continue;
             }
-            $row = DB::table($target->table_name)->where($reference['value_field'] ?? 'id', $sourceId)->first();
-            if ($row && isset($clone['source_field'])) {
+            // 前一个克隆字段可能刚生成当前引用键，按声明顺序解析这种依赖。
+            if (!array_key_exists((string) $value, $rows[$target][$key])) {
+                $rows[$target][$key] += $this->referencedRows($tables[$target], $key, [$value], $groups[$target][$key]['columns']);
+            }
+            $row = $rows[$target][$key][(string) $value];
+            if ($row !== null) {
                 $data[$name] = $row->{$clone['source_field']} ?? null;
             }
         }
+    }
+
+    /** 按请求值返回目标行，保留数据库对文本排序规则和数字键的比较结果。 */
+    private function referencedRows(string $table, string $key, array $values, array $columns): array
+    {
+        $columns = array_unique($columns);
+        $rows = [];
+        foreach (array_chunk(array_values(array_unique($values)), 200) as $batch) {
+            $rows += array_fill_keys(array_map('strval', $batch), null);
+            if ($key === 'id' && !array_filter($batch, static fn ($value) => (string) (int) $value !== (string) $value)) {
+                foreach (DB::table($table)->whereIntegerInRaw('id', $batch)->get(array_unique(['id', ...$columns])) as $row) {
+                    $rows[(string) $row->id] = $row;
+                }
+                continue;
+            }
+            // 空分支提供引用列的数据库类型。序号用于还原请求中的原始拼写。
+            $requested = DB::table($table)->select($key.' as lookup_value')->selectRaw('-1 as lookup_offset')->whereRaw('1 = 0');
+            foreach ($batch as $offset => $value) {
+                $requested->unionAll(DB::query()->selectRaw('? as lookup_value, '.$offset.' as lookup_offset', [$value]));
+            }
+            $query = DB::table($table.' as target')->joinSub($requested, 'requested', 'target.'.$key, '=', 'requested.lookup_value')
+                ->select(array_map(static fn ($column) => 'target.'.$column, $columns))->addSelect('requested.lookup_offset as __lookup_offset');
+            foreach ($query->get() as $row) {
+                $rows[(string) $batch[$row->__lookup_offset]] ??= $row;
+            }
+        }
+        return $rows;
     }
 
     private function evaluateDefault(array $expression, string $fieldType): mixed
@@ -924,7 +1003,7 @@ final class RuntimeEngine implements \PTAdmin\Schema\Contracts\RuntimeEngineInte
         return !isset($params['max_span']) || $end < $start || $end - $start <= (int) $params['max_span'] * $spanSeconds;
     }
 
-    private function validateOptions(mixed $value, array $field): void
+    private function validateOptions(mixed $value, array $field, array &$dictionaryFields): void
     {
         // 清空选项表示未选择；必填由字段校验负责，闭集规则只检查实际选值。
         if ($value === null || $value === '' || $value === []) {
@@ -936,6 +1015,11 @@ final class RuntimeEngine implements \PTAdmin\Schema\Contracts\RuntimeEngineInte
             $code = trim((string) (($options['dictionary'] ?? [])['code'] ?? ''));
             if ($code === '' || $this->dictionaryResolver === null) {
                 throw $this->error('invalid_input', 'dictionary resolver is not available', ['field' => $field['name'] ?? '']);
+            }
+            if ($this->dictionaryResolver instanceof BatchDictionaryResolverInterface) {
+                $dictionaryFields[$field['name']] = ['code' => $code, 'value' => $value,
+                    'multiple' => !empty($field['multiple']), 'type' => (string) ($field['type'] ?? 'string')];
+                return;
             }
             try {
                 $this->dictionaryResolver->assertAllowed(
@@ -1023,214 +1107,128 @@ final class RuntimeEngine implements \PTAdmin\Schema\Contracts\RuntimeEngineInte
         }
         return $data;
     }
-    /**
-     * 列表按引用字段批量加载展示名称，避免每条记录分别查询资源元数据和目标记录。
-     *
-     * @param list<array<string, mixed>> $rows
-     * @return array<string, array<string, mixed>>
-     */
-    private function referenceOutputLabels(array $rows, Schema $schema): array
+    /** 列表和详情共享引用目标。同一资源、键和列的读取在当前结果集内复用。 */
+    private function outputRows(array $rows, Schema $schema, string $resourceKey): array
     {
-        $references = [];
-        foreach ((array) ($schema->toArray()['fields'] ?? []) as $field) {
-            $name = (string) ($field['name'] ?? '');
-            if ($name === '' || !isset($field['reference'])) {
+        $fields = (array) $schema->fields;
+        $groups = [];
+        $rows = array_map(fn ($row) => array_diff_key($row, $this->retiredFields[$resourceKey] ?? []), $rows);
+        foreach ($fields as $field) {
+            $ref = $field['reference'] ?? [];
+            if (empty($ref['resource'])) {
                 continue;
             }
-            $reference = (array) $field['reference'];
-            $resourceKey = (string) ($reference['resource'] ?? '');
-            if ($resourceKey === '') {
-                continue;
+            $target = $ref['resource'];
+            $key = $ref['value_field'] ?? 'id';
+            $groups[$target][$key]['columns'][] = $ref['label_field'] ?? 'id';
+            $mirror = $field['extensions']['mirror'] ?? [];
+            if (isset($mirror['source_field'])) {
+                $groups[$target][$key]['columns'][] = $mirror['source_field'];
             }
-            $values = [];
             foreach ($rows as $row) {
-                $value = $row[$name] ?? null;
-                if (!empty($field['multiple']) && is_string($value)) {
-                    $decoded = json_decode($value, true);
-                    $value = json_last_error() === JSON_ERROR_NONE ? $decoded : $value;
-                }
-                foreach (!empty($field['multiple']) && is_array($value) ? $value : [$value] as $item) {
-                    if (is_int($item) || is_string($item)) {
-                        $values[(string) $item] = $item;
+                $value = $row[$field['name']] ?? null;
+                if (!FieldProtection::hidden($field) && FieldProtection::mode($field) === '' && !isset($field['extensions']['mask'])) {
+                    if (!empty($field['multiple']) && is_string($value)) {
+                        $value = json_decode($value, true);
+                    }
+                    foreach ((array) $value as $item) {
+                        if (is_scalar($item)) {
+                            $groups[$target][$key]['values'][(string) $item] = $item;
+                        }
                     }
                 }
-            }
-            $references[$name] = [
-                'resource' => $resourceKey,
-                'value_field' => (string) ($reference['value_field'] ?? 'id'),
-                'label_field' => (string) ($reference['label_field'] ?? 'id'),
-                'values' => array_values($values),
-            ];
-        }
-        if ($references === []) {
-            return [];
-        }
-
-        $resources = Resource::query()
-            ->whereIn('resource_key', array_values(array_unique(array_column($references, 'resource'))))
-            ->get()
-            ->keyBy('resource_key');
-        $labels = [];
-        foreach ($references as $name => $reference) {
-            $labels[$name] = [];
-            $target = $resources->get($reference['resource']);
-            if ($target === null || $reference['values'] === []) {
-                continue;
-            }
-            foreach (array_chunk($reference['values'], 500) as $values) {
-                foreach (DB::table($target->table_name)->whereIn($reference['value_field'], $values)
-                    ->get([$reference['value_field'], $reference['label_field']]) as $targetRow) {
-                    $labels[$name][(string) $targetRow->{$reference['value_field']}] = $targetRow->{$reference['label_field']};
+                $from = $mirror['from_field'] ?? '';
+                if ($from !== '' && is_scalar($row[$from] ?? null)) {
+                    $groups[$target][$key]['values'][(string) $row[$from]] = $row[$from];
                 }
             }
         }
-
-        return $labels;
-    }
-
-    /**
-     * 列表按镜像字段批量加载源值，避免每条记录分别查询目标资源和目标记录。
-     *
-     * @param list<array<string, mixed>> $rows
-     * @return array<string, array<string, mixed>>
-     */
-    private function mirrorOutputValues(array $rows, Schema $schema): array
-    {
-        $mirrors = [];
-        foreach ((array) ($schema->toArray()['fields'] ?? []) as $field) {
-            $field = (array) $field;
-            $name = (string) ($field['name'] ?? '');
-            $extensions = (array) ($field['extensions'] ?? []);
-            $mirror = (array) ($extensions['mirror'] ?? []);
-            $reference = (array) ($field['reference'] ?? []);
-            if ($name === '' || $mirror === [] || (string) ($mirror['from_field'] ?? '') === '' || (string) ($mirror['source_field'] ?? '') === '') {
-                continue;
-            }
-            $resourceKey = (string) ($reference['resource'] ?? '');
-            if ($resourceKey === '') {
-                continue;
-            }
-            $values = [];
-            $from = (string) $mirror['from_field'];
-            foreach ($rows as $row) {
-                $value = $row[$from] ?? null;
-                if (is_int($value) || is_string($value)) {
-                    $values[(string) $value] = $value;
-                }
-            }
-            $mirrors[$name] = [
-                'resource' => $resourceKey,
-                'value_field' => (string) ($reference['value_field'] ?? 'id'),
-                'source_field' => (string) $mirror['source_field'],
-                'values' => array_values($values),
-            ];
-        }
-        if ($mirrors === []) {
-            return [];
-        }
-
-        $resources = Resource::query()
-            ->whereIn('resource_key', array_values(array_unique(array_column($mirrors, 'resource'))))
-            ->get()
-            ->keyBy('resource_key');
-        $values = [];
-        foreach ($mirrors as $name => $mirror) {
-            $values[$name] = [];
-            $target = $resources->get($mirror['resource']);
-            if ($target === null || $mirror['values'] === []) {
-                continue;
-            }
-            foreach (array_chunk($mirror['values'], 500) as $chunk) {
-                foreach (DB::table($target->table_name)
-                    ->whereIn($mirror['value_field'], $chunk)
-                    ->get([$mirror['value_field'], $mirror['source_field']]) as $targetRow) {
-                    $values[$name][(string) $targetRow->{$mirror['value_field']}] = $targetRow->{$mirror['source_field']} ?? null;
-                }
+        $tables = $rows !== [] && $groups !== [] ? Resource::query()->whereIn('resource_key', array_keys($groups))
+            ->pluck('table_name', 'resource_key')->all() : [];
+        $cache = [];
+        foreach ($tables as $target => $table) {
+            foreach ($groups[$target] as $key => $group) {
+                $cache[$target][$key] = $this->referencedRows($table, $key, $group['values'] ?? [], $group['columns']);
             }
         }
-
-        return $values;
-    }
-
-    /**
-     * @param array<string, array<string, mixed>> $referenceLabels
-     * @param array<string, array<string, mixed>> $mirrorValues
-     */
-    private function output(array $row, Schema $schema, string $resourceKey = '', array $referenceLabels = [], array $mirrorValues = []): array
-    {
-        $row = array_diff_key($row, $this->retiredFields[$resourceKey] ?? []);
-        foreach ((array) $schema->fields as $field) {
+        foreach ($fields as $field) {
             $name = $field['name'];
-            if (array_key_exists($name, $row) && (!empty($field['multiple']) || ($field['type'] ?? '') === 'json') && is_string($row[$name])) {
-                $row[$name] = json_decode($row[$name], true);
-            }
-            if (array_key_exists($name, $row) && $row[$name] !== null && empty($field['multiple'])) {
-                $row[$name] = match ((string) ($field['type'] ?? '')) {
-                    'boolean' => (bool) $row[$name],
-                    'integer' => (int) $row[$name],
-                    'number' => (float) $row[$name],
-                    default => $row[$name],
-                };
-            }
-            $extensions = (array) ($field['extensions'] ?? []);
-            if (FieldProtection::hidden($field)) {
-                unset($row[$name]);
-            }
-            if (array_key_exists($name, $row)) {
-                $row[$name] = FieldProtection::output($row[$name], $field);
-            }
-            if (isset($field['reference'], $row[$name]) && $row[$name] !== null) {
-                $reference = (array) $field['reference'];
-                if (array_key_exists($name, $referenceLabels)) {
+            $ref = $field['reference'] ?? [];
+            $target = $ref['resource'] ?? '';
+            $key = $ref['value_field'] ?? 'id';
+            $mirror = $field['extensions']['mirror'] ?? [];
+            $from = $mirror['from_field'] ?? '';
+            $source = $mirror['source_field'] ?? '';
+            $needed = [];
+            foreach ($rows as &$row) {
+                if (FieldProtection::hidden($field)) {
+                    unset($row[$name]);
+                } elseif (isset($row[$name])) {
                     $value = $row[$name];
-                    if (!empty($field['multiple']) && is_array($value)) {
-                        $labels = [];
-                        foreach ($value as $item) {
-                            if (array_key_exists((string) $item, $referenceLabels[$name])) {
-                                $labels[] = (string) $referenceLabels[$name][(string) $item];
-                            }
-                        }
-                        if ($labels !== []) {
-                            $row['_'.$name.'_label'] = $labels;
-                        }
-                    } elseif (array_key_exists((string) $value, $referenceLabels[$name])) {
-                        $row['_'.$name.'_label'] = $referenceLabels[$name][(string) $value];
+                    if ((!empty($field['multiple']) || ($field['type'] ?? '') === 'json') && is_string($value)) {
+                        $value = json_decode($value, true);
                     }
-                } else {
-                    $target = Resource::query()->where('resource_key', $reference['resource'] ?? '')->first();
-                    if ($target) {
-                        $value = $row[$name];
-                        if (!empty($field['multiple']) && is_array($value)) {
-                            $labels = [];
-                            foreach ($value as $item) {
-                                $targetRow = DB::table($target->table_name)->where($reference['value_field'] ?? 'id', $item)->first();
-                                if ($targetRow) {
-                                    $labels[] = (string) ($targetRow->{$reference['label_field'] ?? 'id'} ?? '');
-                                }
-                            }
-                            if ($labels !== []) {
-                                $row['_'.$name.'_label'] = $labels;
-                            }
-                        } else {
-                            $targetRow = DB::table($target->table_name)->where($reference['value_field'] ?? 'id', $value)->first();
-                            if ($targetRow) {
-                                $row['_'.$name.'_label'] = $targetRow->{$reference['label_field'] ?? 'id'} ?? null;
-                            }
+                    if ($value !== null && empty($field['multiple'])) {
+                        $value = match ($field['type'] ?? '') {
+                            'boolean' => (bool) $value, 'integer' => (int) $value, 'number' => (float) $value,
+                            default => $value,
+                        };
+                    }
+                    $row[$name] = FieldProtection::output($value, $field);
+                }
+                if (isset($tables[$target])) {
+                    foreach ((array) ($row[$name] ?? []) as $value) {
+                        if (is_scalar($value)) {
+                            $needed[(string) $value] = $value;
                         }
+                    }
+                    if ($source !== '' && is_scalar($row[$from] ?? null)) {
+                        $needed[(string) $row[$from]] = $row[$from];
                     }
                 }
             }
-            $this->applyMirrorOutput($row, $field, $mirrorValues);
-        }
-        if ($resourceKey !== '') {
-            $snapshot = $this->runtimeSnapshot();
-            $context = new RuntimeHookContext($resourceKey, 'output.transform', $schema, input: $row);
-            if ($snapshot !== null && $this->hasHookBinding($snapshot, $context)) {
-                return $this->runtimeExecutor?->transform($snapshot, $context, $row) ?? $row;
+            unset($row);
+            if ($needed === []) {
+                continue;
             }
+            $known = $cache[$target][$key] ?? [];
+            $missing = array_diff_key($needed, $known);
+            if ($missing !== []) {
+                $known += $this->referencedRows($tables[$target], $key, $missing, $groups[$target][$key]['columns']);
+                $cache[$target][$key] = $known;
+            }
+            $label = $ref['label_field'] ?? 'id';
+            foreach ($rows as &$row) {
+                $value = $row[$name] ?? null;
+                if (is_array($value) && !empty($field['multiple'])) {
+                    $labels = [];
+                    foreach ($value as $item) {
+                        if (is_scalar($item) && isset($known[(string) $item])) {
+                            $labels[] = (string) ($known[(string) $item]->{$label} ?? '');
+                        }
+                    }
+                    if ($labels !== []) {
+                        $row['_'.$name.'_label'] = $labels;
+                    }
+                } elseif (is_scalar($value) && isset($known[(string) $value])) {
+                    $row['_'.$name.'_label'] = $known[(string) $value]->{$label} ?? null;
+                }
+                if ($source !== '' && is_scalar($row[$from] ?? null) && isset($known[(string) $row[$from]])) {
+                    $row[$name] = $known[(string) $row[$from]]->{$source} ?? null;
+                }
+            }
+            unset($row);
         }
-
-        return $row;
+        $snapshot = $this->runtimeSnapshot();
+        $context = new RuntimeHookContext($resourceKey, 'output.transform', $schema);
+        if ($snapshot !== null && $this->hasHookBinding($snapshot, $context)) {
+            foreach ($rows as &$row) {
+                $context = new RuntimeHookContext($resourceKey, 'output.transform', $schema, input: $row);
+                $row = $this->runtimeExecutor?->transform($snapshot, $context, $row) ?? $row;
+            }
+            unset($row);
+        }
+        return $this->outputBatch($rows, $schema, $resourceKey);
     }
 
     private function outputBatch(array $rows, Schema $schema, string $resourceKey): array
@@ -1355,40 +1353,6 @@ final class RuntimeEngine implements \PTAdmin\Schema\Contracts\RuntimeEngineInte
         return $payload;
     }
 
-    /** @param array<string, array<string, mixed>> $mirrorValues */
-    private function applyMirrorOutput(array &$row, array $field, array $mirrorValues = []): void
-    {
-        $extensions = (array) ($field['extensions'] ?? []);
-        $mirror = (array) ($extensions['mirror'] ?? []);
-        if ($mirror === []) {
-            return;
-        }
-        $from = (string) ($mirror['from_field'] ?? '');
-        $source = (string) ($mirror['source_field'] ?? '');
-        if ($from === '' || $source === '' || !array_key_exists($from, $row)) {
-            return;
-        }
-        $name = (string) ($field['name'] ?? '');
-        if (array_key_exists($name, $mirrorValues)) {
-            $value = $row[$from];
-            if (is_int($value) || is_string($value)) {
-                $key = (string) $value;
-                if (array_key_exists($key, $mirrorValues[$name])) {
-                    $row[$name] = $mirrorValues[$name][$key];
-                }
-            }
-            return;
-        }
-        $reference = (array) ($field['reference'] ?? []);
-        $target = Resource::query()->where('resource_key', $reference['resource'] ?? '')->first();
-        if (!$target) {
-            return;
-        }
-        $related = DB::table($target->table_name)->where($reference['value_field'] ?? 'id', $row[$from])->first();
-        if ($related) {
-            $row[$field['name']] = $related->{$source} ?? null;
-        }
-    }
     private function applyFilters($builder, array $filters, Schema $schema): void
     {
         $fields = [];

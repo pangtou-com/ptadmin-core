@@ -174,6 +174,16 @@ final class SessionManager
             ])->all();
     }
 
+    public function isActiveForSubject(string $sessionId, string $subjectType, string|int $subjectId, string $guardName): bool
+    {
+        $now = $this->format($this->now());
+        return $this->database->table($this->table)
+            ->where('id', $sessionId)->where('subject_type', $subjectType)
+            ->where('subject_id', (string) $subjectId)->where('guard_name', $guardName)
+            ->whereNull('revoked_at')->where('expires_at', '>', $now)->where('absolute_expires_at', '>', $now)
+            ->exists();
+    }
+
     public function revokeByIdForSubject(string $sessionId, string $subjectType, string|int $subjectId, string $guardName): bool
     {
         $revoked = $this->database->table($this->table)

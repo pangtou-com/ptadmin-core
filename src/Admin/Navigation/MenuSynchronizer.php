@@ -101,12 +101,9 @@ final class MenuSynchronizer
      */
     private function syncSources(array $sources): array
     {
-        $existingMenus = $this->database->table('admin_menus')->get()->keyBy('resource_key')->all();
-        $existingPermissions = $this->database->table('admin_resources')->get()->keyBy('resource_key')->all();
-        $allMenus = [];
-        $allPermissions = [];
-        $prepared = [];
-        $sourceByOwner = [];
+        $declarations = [];
+        $menuKeys = [];
+        $permissionKeys = [];
         foreach ($sources as $source) {
             $path = $source['path'];
             $menus = [];
@@ -125,6 +122,29 @@ final class MenuSynchronizer
                 }
                 $this->flatten($decoded, '', $source['owner_type'], $source['owner_code'], $menus, $permissions);
             }
+            $declarations[] = [$source, $menus, $permissions];
+            $menuKeys += array_fill_keys(array_keys($menus), true);
+            $permissionKeys += array_fill_keys(array_keys($permissions), true);
+            foreach ($menus as $key => $menu) {
+                $meta = json_decode($menu['meta_json'], true, 512, JSON_THROW_ON_ERROR);
+                $permissionKeys += array_fill_keys($meta['permission_keys'], true);
+                if ($menu['type'] !== 'group') {
+                    $entry = ExternalNavigationPermission::entry($menu['type'], $key, $menu['entry_permission']);
+                    $position = strrpos($entry, '.');
+                    if ($position !== false) {
+                        $permissionKeys[substr($entry, 0, $position)] = true;
+                    }
+                }
+            }
+        }
+        $existingMenus = $this->existingRows('admin_menus', array_keys($menuKeys), $sources);
+        $inactive = array_filter($sources, static fn ($source) => !$source['active']);
+        $existingPermissions = $this->existingRows('admin_resources', array_keys($permissionKeys), $inactive);
+        $allMenus = [];
+        $allPermissions = [];
+        $prepared = [];
+        $sourceByOwner = [];
+        foreach ($declarations as [$source, $menus, $permissions]) {
             foreach ($menus as $key => $definition) {
                 $menus[$key] = NavigationOverrides::apply($definition, $existingMenus[$key] ?? null);
                 if ($definition['type'] === 'external' && $definition['entry_permission'] === '') {
@@ -155,6 +175,7 @@ final class MenuSynchronizer
         $disableMenus = [];
         $disablePermissions = [];
         $disabledBySource = [];
+        $existingMenus += $this->relatedMenus($allMenus);
         $combinedMenus = array_replace($existingMenus, array_map(static fn (array $row): object => (object) $row, $allMenus));
         $combinedPermissions = array_replace($existingPermissions, array_map(static fn (array $row): object => (object) $row, $allPermissions));
         foreach (['menus' => $existingMenus, 'permissions' => $existingPermissions] as $kind => $existing) {
@@ -201,6 +222,40 @@ final class MenuSynchronizer
             $this->database->table('admin_resources')->whereIn('id', $disablePermissions)->update(['status' => false, 'updated_at' => now()]);
         }
         return $results;
+    }
+
+    /** 同时读取声明编码及本次来源可能需要停用的旧记录。 */
+    private function existingRows(string $table, array $keys, array $sources): array
+    {
+        $rows = $this->database->table($table)->whereIn('resource_key', $keys);
+        foreach (array_unique(array_column($sources, 'owner_type')) as $type) {
+            $codes = array_column(array_filter($sources, static fn ($source) => $source['owner_type'] === $type), 'owner_code');
+            $rows->orWhere(static fn ($owner) => $owner->where('status', true)
+                ->where('meta_json->owner_type', $type)->whereIn('meta_json->owner_code', $codes));
+        }
+        return $rows->get()->keyBy('resource_key')->all();
+    }
+
+    /** 使用覆盖后的路径检查冲突，按父键递归取回跨来源祖先。 */
+    private function relatedMenus(array $menus): array
+    {
+        $parents = array_values(array_unique(array_diff(array_column($menus, 'parent_key'), [''], array_keys($menus))));
+        $paths = array_values(array_unique(array_diff(array_column($menus, 'path'), [''])));
+        $related = [];
+        if ($paths !== []) {
+            $related = $this->database->table('admin_menus')->whereIn('path', $paths)->whereNull('deleted_at')
+                ->where('is_menu', true)->get()->keyBy('resource_key')->all();
+        }
+        if ($parents !== []) {
+            $connection = $this->database->connection();
+            $table = $connection->getQueryGrammar()->wrapTable('admin_menus');
+            $anchor = $connection->table('admin_menus')->select('resource_key', 'parent_key')->whereIn('resource_key', $parents);
+            $sql = "with recursive ancestors as (".$anchor->toSql()."
+                union select m.resource_key, m.parent_key from $table m join ancestors a on a.parent_key = m.resource_key
+            ) select m.* from $table m join ancestors a on a.resource_key = m.resource_key";
+            $related += array_column($connection->select($sql, $anchor->getBindings()), null, 'resource_key');
+        }
+        return $related;
     }
 
     /** @param list<mixed> $nodes @param array<string,array<string,mixed>> $menus @param array<string,array<string,mixed>> $permissions */
@@ -422,8 +477,8 @@ final class MenuSynchronizer
     {
         $changes = $this->changes($definitions, $existing);
         $rows = $changes['rows'];
-        if ($rows !== []) {
-            $this->database->table($table)->upsert($rows, ['resource_key'], array_values(array_diff(array_keys($rows[0]), ['resource_key', 'created_at'])));
+        foreach (array_chunk($rows, 50) as $batch) {
+            $this->database->table($table)->upsert($batch, ['resource_key'], array_values(array_diff(array_keys($rows[0]), ['resource_key', 'created_at'])));
         }
         return $changes['counts'];
     }

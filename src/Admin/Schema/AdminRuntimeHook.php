@@ -896,7 +896,16 @@ final class AdminRuntimeHook
         if ($parentKey === $resourceKey) {
             throw $this->error('resource_parent_cycle', '权限资源不能将自身设为父级。', ['resource_key' => $resourceKey]);
         }
-        $parents = AdminMenu::query()->pluck('parent_key', 'resource_key')->all();
+        $model = new AdminMenu();
+        $connection = $model->getConnection();
+        $table = $connection->getQueryGrammar()->wrapTable($model->getTable());
+        $sql = "with recursive ancestors as (
+            select resource_key, parent_key from $table where resource_key = ? and deleted_at is null
+            union
+            select menu.resource_key, menu.parent_key from $table menu
+            join ancestors on menu.resource_key = ancestors.parent_key where menu.deleted_at is null
+        ) select resource_key, parent_key from ancestors";
+        $parents = array_column($connection->select($sql, [$parentKey]), 'parent_key', 'resource_key');
         if (!array_key_exists($parentKey, $parents)) {
             throw $this->error('invalid_parent_resource', '父权限资源不存在。', ['parent_key' => $parentKey]);
         }

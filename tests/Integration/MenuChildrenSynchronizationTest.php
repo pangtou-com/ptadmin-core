@@ -206,6 +206,34 @@ final class MenuChildrenSynchronizationTest extends TestCase
         self::assertSame($before, DB::table('admin_menus')->get()->toJson());
     }
 
+    public function testSingleOwnerSyncReadsOnlyRelatedMenusAndPermissionsAtBothScales(): void
+    {
+        $this->write([$this->group('foreign.root', [$this->group('foreign.parent')]), $this->group('unrelated')]);
+        $this->sync('core');
+        foreach ([10, 100] as $size) {
+            $definitions = [];
+            foreach (range(1, $size) as $id) {
+                $definitions[] = $this->group('group'.$id) + ['parent_key' => 'foreign.parent'];
+            }
+            $this->write($definitions);
+            $this->sync('app');
+            DB::enableQueryLog();
+            DB::flushQueryLog();
+            try {
+                $result = $this->sync('app');
+                $sql = array_column(DB::getQueryLog(), 'query');
+            } finally {
+                DB::disableQueryLog();
+            }
+            self::assertSame($size, $result['unchanged']);
+            self::assertCount(3, $sql);
+            foreach ($sql as $query) {
+                self::assertStringContainsString('where', $query);
+            }
+            self::assertTrue((bool) DB::table('admin_menus')->where('resource_key', 'unrelated')->value('status'));
+        }
+    }
+
     private function write(array $definitions): void
     {
         file_put_contents($this->root.'/resources/menu.json', json_encode($definitions, JSON_THROW_ON_ERROR));

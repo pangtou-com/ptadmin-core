@@ -72,8 +72,51 @@ final class DictionarySynchronizer
                 if (isset($codes[$code])) {
                     throw new DictionaryException('字典声明中存在重复编码：'.$code, 'dictionary_declaration_duplicate');
                 }
-                $codes[$code] = true;
-                $this->syncDefinition($input, $code, $source, $ownerCode);
+                $codes[$code] = $input;
+            }
+            $stored = DictionaryDefinition::withTrashed()->select('admin_dicts.*')
+                ->addSelect(['existing_item_id' => DictionaryItem::withTrashed()->select('id')
+                    ->whereColumn('dict_id', 'admin_dicts.id')->limit(1)])
+                ->whereIn('code', array_keys($codes))->orderBy('code')->lockForUpdate()->get()->keyBy('code');
+            $definitionsByCode = [];
+            foreach ($codes as $code => $input) {
+                $definitionsByCode[$code] = $this->prepareDefinition($input, $code, $source, $ownerCode, $stored->get($code));
+            }
+            $this->persistChanges($definitionsByCode);
+            $newCodes = array_diff_key($definitionsByCode, $stored->all());
+            foreach (array_chunk(array_keys($newCodes), 300) as $batch) {
+                foreach (DictionaryDefinition::query()->whereIn('code', $batch)->pluck('id', 'code') as $code => $id) {
+                    $definitionsByCode[$code]->id = $id;
+                }
+            }
+            $entries = [];
+            $values = [];
+            foreach ($definitionsByCode as $code => $definition) {
+                $entries[$code] = $this->entries($definition, $codes[$code]);
+                $values[$definition->id] = array_column($entries[$code], 'value');
+            }
+            $items = $this->dictionaries->itemsByRequestedValues($values, true);
+            $changes = [];
+            foreach ($entries as $code => $declared) {
+                $definition = $definitionsByCode[$code];
+                foreach ($declared as $entry) {
+                    $item = $items[$definition->id][$entry['value']] ?? null;
+                    $model = $this->prepareItem($definition, $entry, $entry['value'], $source, $ownerCode, $item);
+                    if ($model->exists) {
+                        $changes['id:'.$model->id] = $model;
+                    } else {
+                        $changes[] = $model;
+                    }
+                }
+            }
+            $this->persistChanges($changes);
+            foreach (array_chunk($values, 100, true) as $group) {
+                DictionaryItem::query()->where(['source' => $source, 'owner_code' => $ownerCode])->where('enabled', true)
+                    ->where(static function ($scope) use ($group): void {
+                        foreach ($group as $id => $declared) {
+                            $scope->orWhere(static fn ($query) => $query->where('dict_id', $id)->whereNotIn('value', $declared));
+                        }
+                    })->update(['enabled' => false]);
             }
 
             $stale = DictionaryDefinition::query()->where(['source' => $source, 'owner_code' => $ownerCode]);
@@ -87,9 +130,8 @@ final class DictionarySynchronizer
     }
 
     /** @param array<string, mixed> $input */
-    private function syncDefinition(array $input, string $code, string $source, string $ownerCode): void
+    private function prepareDefinition(array $input, string $code, string $source, string $ownerCode, ?DictionaryDefinition $existing): DictionaryDefinition
     {
-        $existing = DictionaryDefinition::withTrashed()->where('code', $code)->first();
         if ($existing?->trashed()) {
             throw new DictionaryException('字典编码已被删除记录占用：'.$code, 'dictionary_code_exists', 409);
         }
@@ -108,7 +150,7 @@ final class DictionarySynchronizer
             'extension_policy' => (string) ($input['extension_policy'] ?? 'closed'),
             'status' => true,
         ];
-        if ($definition->exists && $definition->value_type !== $attributes['value_type'] && DictionaryItem::withTrashed()->where('dict_id', $definition->getKey())->exists()) {
+        if ($definition->exists && $definition->value_type !== $attributes['value_type'] && $definition->getAttribute('existing_item_id') !== null) {
             throw new DictionaryException('已有条目的代码字典不能修改值类型：'.$code, 'dictionary_value_type_locked');
         }
         $changed = !$definition->exists || array_filter(
@@ -118,8 +160,39 @@ final class DictionarySynchronizer
         ) !== [];
         $definition->fill($attributes);
         $definition->version = $definition->exists ? (int) $definition->version + ($changed ? 1 : 0) : 1;
-        $definition->save();
 
+        return $definition;
+    }
+
+    /** 新增仍使用 insert，让唯一约束拒绝并发抢占的其他来源记录。 */
+    private function persistChanges(array $models): void
+    {
+        $writes = [];
+        foreach ($models as $model) {
+            if ($model->exists && !$model->isDirty()) {
+                continue;
+            }
+            $attributes = $model->updateTimestamps()->getAttributes();
+            unset($attributes['existing_item_id'], $attributes['lookup_value']);
+            $writes[$model->getTable()][$model->exists ? 'update' : 'insert'][] = $attributes;
+        }
+        foreach ($writes as $table => $operations) {
+            foreach ($operations as $action => $rows) {
+                foreach (array_chunk($rows, 50) as $batch) {
+                    if ($action === 'insert') {
+                        DB::table($table)->insert($batch);
+                    } else {
+                        $columns = array_diff(array_keys($batch[0]), ['id', 'created_at', 'deleted_at']);
+                        DB::table($table)->upsert($batch, ['id'], array_values($columns));
+                    }
+                }
+            }
+        }
+    }
+
+    private function entries(DictionaryDefinition $definition, array $input): array
+    {
+        $code = $definition->code;
         $itemValues = [];
         foreach ((array) ($input['entries'] ?? []) as $itemInput) {
             if (!is_array($itemInput) || array_is_list($itemInput)) {
@@ -133,25 +206,15 @@ final class DictionarySynchronizer
             if (trim((string) ($itemInput['label'] ?? '')) === '') {
                 throw new DictionaryException('字典条目名称不能为空：'.$code.'.'.$itemValue, 'dictionary_declaration_invalid');
             }
-            $itemValues[$identity] = $itemValue;
-            $this->syncItem($definition, $itemInput, $itemValue, $source, $ownerCode);
+            $itemInput['value'] = $itemValue;
+            $itemValues[$identity] = $itemInput;
         }
-
-        $removed = DictionaryItem::query()->where([
-            'dict_id' => $definition->getKey(),
-            'source' => $source,
-            'owner_code' => $ownerCode,
-        ]);
-        if ($itemValues !== []) {
-            $removed->whereNotIn('value', array_values($itemValues));
-        }
-        $removed->update(['enabled' => false]);
+        return $itemValues;
     }
 
     /** @param array<string, mixed> $input */
-    private function syncItem(DictionaryDefinition $definition, array $input, string $value, string $source, string $ownerCode): void
+    private function prepareItem(DictionaryDefinition $definition, array $input, string $value, string $source, string $ownerCode, ?DictionaryItem $item): DictionaryItem
     {
-        $item = DictionaryItem::withTrashed()->where('dict_id', $definition->getKey())->where('value', $value)->first();
         if ($item?->trashed()) {
             throw new DictionaryException('字典选项值已被删除记录占用：'.$definition->code.'.'.$value, 'dictionary_item_value_exists', 409);
         }
@@ -169,7 +232,7 @@ final class DictionarySynchronizer
             'enabled' => array_key_exists('enabled', $input) ? (bool) $input['enabled'] : true,
             'sort' => (int) ($input['sort'] ?? 0),
         ]);
-        $item->save();
+        return $item;
     }
 
     /** @param array<string, mixed> $input */

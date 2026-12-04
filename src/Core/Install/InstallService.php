@@ -235,9 +235,7 @@ final class InstallService
                 throw $exception;
             }
         }
-        foreach ($definitions as $definition) {
-            $this->configs->syncDefinition($definition + ['owner_type' => 'core', 'owner_code' => 'ptadmin']);
-        }
+        $this->configs->syncDefinitions('core', 'ptadmin', $definitions);
 
         return count($definitions);
     }

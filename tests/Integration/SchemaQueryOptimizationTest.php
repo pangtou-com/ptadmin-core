@@ -37,7 +37,12 @@ final class SchemaQueryOptimizationTest extends TestCase
     {
         parent::setUp();
         $this->createMetadataTables();
-        $this->createResourceTable('schema_tree_nodes', ['parent_id', 'sort', 'title']);
+        DatabaseSchema::create('schema_tree_nodes', static function (Blueprint $table): void {
+            $table->id();
+            $table->bigInteger('parent_id')->nullable();
+            $table->integer('sort');
+            $table->string('title');
+        });
         $this->createResourceTable('schema_categories', ['label']);
         $this->createResourceTable('schema_orders', ['category_id', 'category_name']);
         $this->seedResource('test.tree', 'schema_tree_nodes', [
@@ -78,6 +83,28 @@ final class SchemaQueryOptimizationTest extends TestCase
 
         self::assertLessThanOrEqual(10, $small);
         self::assertLessThanOrEqual($small + 1, $large);
+    }
+
+    public function testReorderSiblingsWritesPositionsInOneBatchAndRollsBackInvalidMoves(): void
+    {
+        $tree = new TreeService();
+        $counts = [];
+        foreach ([10, 100] as $size) {
+            DB::table('schema_tree_nodes')->delete();
+            $this->insertTreeRoots($size);
+            $counts[] = $this->countQueries(function () use ($tree, $size): void {
+                $tree->moveNode(['resource' => 'test.tree', 'id' => $size, 'before_id' => 1]);
+            });
+            self::assertSame([$size, ...range(1, $size - 1)], DB::table('schema_tree_nodes')->orderBy('sort')->pluck('id')->all());
+            try {
+                $tree->moveNode(['resource' => 'test.tree', 'id' => $size, 'parent_id' => 2, 'before_id' => 1]);
+                self::fail('不同父节点不能作为排序锚点');
+            } catch (\PTAdmin\Schema\Contract\SchemaError $error) {
+                self::assertStringContainsString('sibling', $error->getMessage());
+            }
+            self::assertNull(DB::table('schema_tree_nodes')->where('id', $size)->value('parent_id'));
+        }
+        self::assertSame($counts[0], $counts[1]);
     }
 
     public function testTreeQueryChunksLargeParentValueSets(): void
@@ -123,6 +150,52 @@ final class SchemaQueryOptimizationTest extends TestCase
         self::assertSame([2, 3], array_column($result['items'], 'id'));
         self::assertNotEmpty(array_filter($queries, static fn (string $sql): bool => str_contains($sql, 'schema_tree_nodes') && str_contains($sql, 'parent_id') && str_contains($sql, ' in ')));
         self::assertSame([], array_filter($queries, static fn (string $sql): bool => str_contains($sql, 'schema_tree_nodes') && str_starts_with($sql, 'select *') && !str_contains($sql, ' where ')));
+    }
+
+    public function testLimitedTreeReadsOnlyTheRequestedBranchAndPreservesBoundaryCounts(): void
+    {
+        DB::table('schema_tree_nodes')->insert([
+            ['id' => 1, 'parent_id' => null, 'sort' => 1, 'title' => '根'],
+            ['id' => 2, 'parent_id' => 1, 'sort' => 2, 'title' => '子'],
+            ['id' => 3, 'parent_id' => 2, 'sort' => 3, 'title' => '孙'],
+            ['id' => 4, 'parent_id' => 0, 'sort' => 4, 'title' => '其他根'],
+        ]);
+        DB::enableQueryLog();
+        $trees = new TreeService();
+        $params = ['resource' => 'test.tree', 'max_depth' => 1];
+        $roots = $trees->getTree($params)['items'];
+        self::assertSame([1, 4], array_column($roots, 'id'));
+        $branch = $trees->getTree($params + ['root_id' => 1, 'include_root' => true])['items'];
+        self::assertSame([1], array_column($branch, 'id'));
+        self::assertSame(2, $branch[0]['children'][0]['id']);
+        self::assertSame(1, $branch[0]['children'][0]['children_count']);
+        $children = $trees->getTree($params + ['root_id' => 1])['items'];
+        self::assertSame(3, $children[0]['children'][0]['id']);
+        $recursive = array_filter(DB::getQueryLog(), static fn (array $query): bool => str_contains($query['query'], 'tree_depth < ?'));
+        self::assertCount(3, $recursive);
+    }
+
+    public function testStringTreeRootsAcceptNullZeroAndEmptyString(): void
+    {
+        $this->createResourceTable('schema_keyed_nodes', ['code', 'parent_key', 'sort']);
+        $this->seedResource('test.keyed', 'schema_keyed_nodes', [
+            'name' => 'keyed',
+            'tree' => ['enabled' => true, 'key_field' => 'code', 'parent_field' => 'parent_key', 'order_field' => 'sort'],
+            'fields' => [
+                ['name' => 'code', 'type' => 'string', 'persisted' => true],
+                ['name' => 'parent_key', 'type' => 'string', 'persisted' => true],
+                ['name' => 'sort', 'type' => 'integer', 'persisted' => true],
+            ],
+        ]);
+        foreach ([null, '0', '', 'root3'] as $index => $parent) {
+            DB::table('schema_keyed_nodes')->insert(['id' => $index + 1, 'code' => 'root'.($index + 1), 'parent_key' => $parent, 'sort' => $index]);
+        }
+        $trees = new TreeService();
+        $query = ['resource' => 'test.keyed'];
+        self::assertSame([1, 2, 3], array_column($trees->listRoots($query)['items'], 'id'));
+        $roots = $trees->getTree($query + ['max_depth' => 1])['items'];
+        self::assertSame([1, 2, 3], array_column($roots, 'id'));
+        self::assertSame([4], array_column($roots[2]['children'], 'id'));
     }
 
     public function testAncestorLookupDoesNotLoadUnrelatedTreeRows(): void
@@ -191,6 +264,144 @@ final class SchemaQueryOptimizationTest extends TestCase
 
         self::assertLessThanOrEqual(10, $queries);
         self::assertCount(60, $result['selected']);
+    }
+
+    public function testDetailBatchesMultiReferenceLabelsAndPreservesOrderAndDatabaseEquality(): void
+    {
+        $this->createResourceTable('test_multi_refs', ['categories']);
+        $this->seedResource('test.multi_refs', 'test_multi_refs', ['name' => 'multi_refs', 'fields' => [
+            ['name' => 'categories', 'type' => 'integer', 'multiple' => true, 'persisted' => true,
+                'reference' => ['resource' => 'test.categories', 'value_field' => 'id', 'label_field' => 'label']],
+        ]]);
+        foreach (range(1, 100) as $id) {
+            DB::table('schema_categories')->insert(['id' => $id, 'label' => '分类'.$id]);
+        }
+        $runtime = $this->runtime();
+        $counts = [];
+        foreach ([10, 100] as $size) {
+            $values = [...range($size, 1), '01', 99999];
+            $row = DB::table('test_multi_refs')->insertGetId(['categories' => json_encode($values)]);
+            $counts[] = $this->countQueries(function () use ($runtime, $row, $size): void {
+                $detail = $runtime->detail(['resource' => 'test.multi_refs', 'id' => $row]);
+                self::assertSame([...array_map(static fn ($id) => '分类'.$id, range($size, 1)), '分类1'], $detail['item']['_categories_label']);
+            });
+        }
+        self::assertSame($counts[0], $counts[1]);
+    }
+
+    public function testWritingClosedDictionaryFieldsUsesTwoDictionaryReads(): void
+    {
+        (require dirname(__DIR__, 2).'/database/migrations/2026_09_20_000010_create_admin_dictionary_tables.php')->up();
+        DatabaseSchema::create('schema_publish_tasks', static function (Blueprint $table): void {
+            $table->id();
+            $table->integer('resource_id');
+            $table->string('status');
+        });
+        $sync = app(\PTAdmin\Core\Dictionary\DictionarySynchronizer::class);
+        $runtime = $this->runtime();
+        $counts = [];
+        foreach ([10, 100] as $size) {
+            $fields = [];
+            $data = [];
+            $definitions = [];
+            foreach (range(1, $size) as $id) {
+                $field = 'field_'.$id;
+                $code = 'test.dict'.$id;
+                $value = 'v'.$id;
+                $fields[] = ['name' => $field, 'type' => 'string', 'options' => ['mode' => 'dictionary',
+                    'value_policy' => 'closed', 'dictionary' => ['code' => $code]]];
+                $data[$field] = $value;
+                $definitions[] = ['code' => $code, 'title' => $field, 'entries' => [['value' => $value, 'label' => $value]]];
+            }
+            $sync->syncDefinitions($definitions, 'system', 'ptadmin');
+            $resource = 'test.dicts'.$size;
+            $table = 'test_dicts'.$size;
+            $this->createResourceTable($table, array_keys($data));
+            $this->seedResource($resource, $table, ['name' => 'dicts'.$size, 'fields' => $fields]);
+            DB::enableQueryLog();
+            DB::flushQueryLog();
+            $result = $runtime->create(['resource' => $resource, 'data' => $data]);
+            $queries = array_column(DB::getQueryLog(), 'query');
+            DB::disableQueryLog();
+            $counts[] = count($queries);
+            self::assertCount(2, array_filter($queries, static fn ($q) => str_contains($q, 'admin_dict')));
+            self::assertSame($data, array_intersect_key($result['item'], $data));
+            $data[$field] = '不存在';
+            try {
+                $runtime->create(['resource' => $resource, 'data' => $data]);
+                self::fail('必须拒绝最后一个字段的非法选项');
+            } catch (\PTAdmin\Schema\Contract\SchemaError $error) {
+                self::assertSame($field, $error->details['field']);
+            }
+            self::assertSame(1, DB::table($table)->count());
+        }
+        self::assertSame($counts[0], $counts[1]);
+    }
+
+    public function testGeneratedValuesSelectFirstFreeSlugAndSequenceAcrossOccupiedRows(): void
+    {
+        DatabaseSchema::create('schema_publish_tasks', static function (Blueprint $table): void {
+            $table->id();
+            $table->integer('resource_id');
+            $table->string('status');
+        });
+        $this->createResourceTable('test_generated', ['title', 'slug', 'serial']);
+        $this->seedResource('test.generated', 'test_generated', ['name' => 'generated', 'fields' => [
+            ['name' => 'title', 'type' => 'string', 'persisted' => true],
+            ['name' => 'slug', 'type' => 'string', 'persisted' => true, 'extensions' => ['generator' => ['type' => 'slug', 'source_field' => 'title']]],
+            ['name' => 'serial', 'type' => 'string', 'persisted' => true, 'extensions' => ['generator' => ['type' => 'sequence', 'pattern' => 'REF-{seq:3}']]],
+        ]]);
+        $runtime = $this->runtime();
+        $counts = [];
+        foreach ([10, 100] as $size) {
+            DB::table('test_generated')->delete();
+            $rows = [];
+            foreach (range(1, $size) as $i) {
+                $rows[] = ['title' => 'sample', 'slug' => $i === 1 ? 'sample' : 'sample-'.$i, 'serial' => sprintf('REF-%03d', $i)];
+            }
+            DB::table('test_generated')->insert($rows);
+            $counts[] = $this->countQueries(function () use ($runtime, $size): void {
+                $result = $runtime->create(['resource' => 'test.generated', 'data' => ['title' => 'sample']]);
+                self::assertSame('sample-'.($size + 1), $result['item']['slug']);
+                self::assertSame(sprintf('REF-%03d', $size + 1), $result['item']['serial']);
+            });
+        }
+        self::assertSame($counts[0], $counts[1]);
+    }
+
+    public function testCreateClonesDistinctReferenceRowsInOneBatch(): void
+    {
+        DatabaseSchema::create('schema_publish_tasks', static function (Blueprint $table): void {
+            $table->id();
+            $table->integer('resource_id');
+            $table->string('status');
+        });
+        foreach (range(1, 100) as $id) {
+            DB::table('schema_categories')->insert(['id' => $id, 'label' => '分类'.$id]);
+        }
+        $counts = [];
+        foreach ([10, 100] as $size) {
+            $fields = [];
+            $data = [];
+            foreach (range(1, $size) as $id) {
+                $data['source_'.$id] = $id;
+                $fields[] = ['name' => 'source_'.$id, 'type' => 'integer', 'persisted' => true];
+                $fields[] = ['name' => 'copy_'.$id, 'type' => 'string', 'persisted' => true,
+                    'reference' => ['resource' => 'test.categories', 'value_field' => 'id', 'label_field' => 'label'],
+                    'extensions' => ['clone' => ['from_field' => 'source_'.$id, 'source_field' => 'label']]];
+            }
+            $table = 'test_clones'.$size;
+            $this->createResourceTable($table, array_column($fields, 'name'));
+            $resource = 'test.clones'.$size;
+            $this->seedResource($resource, $table, ['name' => 'clones'.$size, 'fields' => $fields]);
+            $counts[] = $this->countQueries(function () use ($resource, $data, $size): void {
+                $result = $this->runtime()->create(['resource' => $resource, 'data' => $data]);
+                foreach (range(1, $size) as $id) {
+                    self::assertSame('分类'.$id, $result['item']['copy_'.$id]);
+                }
+            });
+        }
+        self::assertSame($counts[0], $counts[1]);
     }
 
     public function testMirrorOutputIsLoadedInBatchForListRows(): void
@@ -355,7 +566,7 @@ final class SchemaQueryOptimizationTest extends TestCase
             }
         };
 
-        return new RuntimeEngine($authorization, null, $subjectContext);
+        return new RuntimeEngine($authorization, null, $subjectContext, dictionaryResolver: app(\PTAdmin\Core\Dictionary\DictionaryResolver::class));
     }
 
     private function countQueries(callable $callback): int
