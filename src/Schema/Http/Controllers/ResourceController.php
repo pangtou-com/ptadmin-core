@@ -81,6 +81,9 @@ final class ResourceController extends Controller
                 if ($permission !== '' && !AdminAuth::can($permission)) {
                     throw new SchemaError('forbidden', '没有使用所选设计流程的权限。', ['design_flow_id' => $flowId]);
                 }
+                if (trim($input->namespace) !== ($flow['namespace'] ?? 'app')) {
+                    throw new SchemaError('design_flow_unavailable', '命名空间由设计流程确定，不能修改。', ['design_flow_id' => $flowId]);
+                }
             }
             return $resources->createResource($input);
         });

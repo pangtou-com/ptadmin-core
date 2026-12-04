@@ -94,6 +94,35 @@ final class UnifiedAuthorizationTest extends TestCase
         self::assertFalse(DB::table('schema_resources')->where('resource_key', 'cms.missing')->exists());
     }
 
+    public function testOnlyCustomModelsCanChooseAnUnboundNamespaceOverHttp(): void
+    {
+        $this->resource = (int) DB::table('admin_resources')->where('resource_key', 'schema.resources')->value('id');
+        $this->grant('admin', ['create', 'update'], 'allow', 0);
+        $token = app(SessionManager::class)->issue(Admin::class, $this->admin->id, 'admin')->toArray()['access_token'];
+        $this->withToken($token);
+        $manifest = ['code' => 'example', 'design_flows' => [[
+            'id' => 'content', 'target' => 'schema.designer', 'permission' => 'schema.resources.update',
+            'steps' => [['id' => 'basic', 'title' => '基础设置', 'mount' => ['host_module' => ['ref' => 'schema.basic']]]],
+        ]]];
+        app(\PTAdmin\Addon\Frontend\FrontendRegistry::class)->withAddonDesignFlows($this->storage.'/addons/example', $manifest, function (): void {
+            $input = ['namespace' => 'custom', 'name' => 'news_article', 'title' => '新闻', 'design_flow_id' => 'example:content'];
+            $this->postJson('/ptadmin/schema/resources', $input)->assertStatus(422)
+                ->assertJsonPath('data.code', 'design_flow_unavailable');
+            $this->postJson('/ptadmin/schema/resources', array_replace($input, ['namespace' => 'app']))->assertOk()
+                ->assertJsonPath('data.resource.resource_key', 'app.news_article');
+            $this->postJson('/ptadmin/schema/resources', array_replace($input, ['design_flow_id' => '']))->assertOk()
+                ->assertJsonPath('data.resource.resource_key', 'custom.news_article');
+            foreach (['News', '新闻', '1news', 'news-article', 'cms.article', str_repeat('a', 49)] as $name) {
+                $this->postJson('/ptadmin/schema/resources', ['namespace' => 'custom', 'name' => $name, 'title' => '新闻'])
+                    ->assertStatus(422)->assertJsonPath('data.code', 'invalid_input');
+            }
+            $this->postJson('/ptadmin/schema/resources', ['namespace' => 'custom', 'name' => 'news_article', 'title' => '重复模型'])
+                ->assertStatus(422)->assertJsonPath('data.code', 'resource_key_conflict');
+            $this->postJson('/ptadmin/schema/resources', ['namespace' => 'other', 'name' => 'news_article', 'title' => '其他模型'])
+                ->assertOk()->assertJsonPath('data.resource.resource_key', 'other.news_article');
+        });
+    }
+
     public function testSessionSubjectIsClearedAfterSuccessFailureAndRejectedSession(): void
     {
         $context = app(\PTAdmin\Schema\Contracts\SchemaSubjectContextInterface::class);
